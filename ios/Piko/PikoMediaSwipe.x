@@ -665,7 +665,7 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
             };
             UIViewController *old = s2.viewer;
             [s2 tap:media post:sw.next index:sw.index];
-            [s2 follow:sw from:old tries:100];
+            [s2 follow:sw from:old last:CGRectNull tries:100];
         };
         if (s.viewer) [s close:s.viewer then:open];
         else open();
@@ -678,13 +678,15 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
 }
 
 /// While the page slides in: as soon as X's viewer for the next post has laid its photo out, ours drifts there,
-/// so it is in place before the cover goes.
-- (void)follow:(PMSWSwipe *)sw from:(UIViewController *)old tries:(int)tries {
-    if (sw.done || tries <= 0 || !sw.photo.image) return;
+/// so it is in place before the cover goes. X first zooms its photo in from the post, so only a photo centred
+/// across the screen and holding still counts.
+- (void)follow:(PMSWSwipe *)sw from:(UIViewController *)old last:(CGRect)last tries:(int)tries {
+    if (sw.done || tries <= 0 || !sw.photo.image || PMSWIsVideo(sw.next.status, sw.index)) return;
     UIViewController *top = PMSWTop(self.timeline.view.window);
     CGRect r = top && top != old ? PMSWLaidOutPhoto(top.view) : CGRectNull;
     CGFloat w = sw.stage.bounds.size.width;
-    if (!CGRectIsNull(r) && r.size.width > w / 2) {
+    BOOL laidOut = !CGRectIsNull(r) && fabs(CGRectGetMidX(r) - w / 2) < 1.5 && (r.size.width > w - 1.5 || r.size.height > w);
+    if (laidOut && CGRectEqualToRect(CGRectIntegral(r), CGRectIntegral(last))) {
         CGRect target = [sw.stage convertRect:r fromView:nil];  // the page lines up with the stage once slid
         if (fabs(CGRectGetMinY(target) - CGRectGetMinY(sw.photo.frame)) > 0.5 || fabs(target.size.width - sw.photo.frame.size.width) > 0.5) {
             PMSWLog([NSString stringWithFormat:@"follow: %@ -> %@%@", NSStringFromCGRect(sw.photo.frame), NSStringFromCGRect(target), sw.slid ? @" (after slide)" : @""]);
@@ -694,7 +696,7 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
     }
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.02 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf follow:sw from:old tries:tries - 1];
+        [weakSelf follow:sw from:old last:laidOut ? r : CGRectNull tries:tries - 1];
     });
 }
 
@@ -711,7 +713,8 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
         CGRect drawn = PMSWDrawnVideo(self.viewer.view);
         if (!CGRectIsNull(drawn)) target = [sw.stage convertRect:drawn fromView:nil];
         CGRect photo = CGRectIsNull(target) ? PMSWLaidOutPhoto(self.viewer.view) : CGRectNull;
-        if (!CGRectIsNull(photo)) target = [sw.stage convertRect:photo fromView:nil];
+        CGFloat w = sw.stage.bounds.size.width;
+        if (!CGRectIsNull(photo) && fabs(CGRectGetMidX(photo) - w / 2) < 1.5) target = [sw.stage convertRect:photo fromView:nil];
     }
     // X still laying its photo out (far from where it settles): keep ours where it is.
     CGRect placed = sw.photo.frame;
