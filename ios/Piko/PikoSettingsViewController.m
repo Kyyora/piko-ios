@@ -274,6 +274,17 @@ static NSDictionary *PikoResolve(NSDictionary *row) {
                                @"value": PikoResponseLogURL().lastPathComponent, @"key": @"share_response_log" }];
         }
         if (rows.count) [out addObject:@{ @"title": title, @"rows": rows }];
+        if ([s[@"section"] isEqualToString:@"Timeline"]) {
+            // iOS only (PikoMediaSwipe.x): swiping from post to post in X's media viewer.
+            [out addObject:@{ @"title": @"Media viewer swipes", @"rows": @[
+                @{ @"kind": @(PikoRowSwitch), @"key": @"media_swipe_profile", @"title": @"=Swipe through a profile's media",
+                   @"desc": @"=In the media viewer opened from a profile, swipe left or right past a post's last photo or video to open the account's next or previous post with media." },
+                @{ @"kind": @(PikoRowSwitch), @"key": @"media_swipe_timeline", @"title": @"=Swipe from the timeline to the poster's media",
+                   @"desc": @"=In the media viewer opened anywhere else, swipe left or right past a post's photos and videos to open the poster's profile and keep swiping through their posts with media." },
+                @{ @"kind": @(PikoRowSwitch), @"key": @"media_swipe_include_reposts", @"title": @"=Include reposts and quoted posts",
+                   @"desc": @"=Also swipe through posts the account reposted and the posts it quoted." },
+            ] }];
+        }
     }
     for (NSString *method in methods) {
         for (NSString *page in PikoNFBPagesForSection(method)) {
@@ -329,7 +340,7 @@ static NSDictionary *PikoResolve(NSDictionary *row) {
 - (NSString *)descOf:(NSDictionary *)row {
     if (row[@"category"]) return row[@"category"][@"summary"] ? PikoString(row[@"category"][@"summary"]) : nil;
     NSDictionary *entry = row[@"nfbEntry"];
-    NSString *desc = row[@"extra"] ? PikoNFBDetail(entry) : ([row[@"desc"] length] ? PikoString(row[@"desc"]) : row[@"value"]);
+    NSString *desc = row[@"extra"] ? PikoNFBDetail(entry) : ([row[@"desc"] length] ? PikoOptionLabel(row[@"desc"]) : row[@"value"]);
     if (entry && !PikoNFBIsToggle(entry)) desc = PikoAppend(desc, [_nfb subtitle:entry page:row[@"nfbPage"]]);
     return desc;
 }

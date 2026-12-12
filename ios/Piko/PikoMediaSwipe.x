@@ -9,7 +9,11 @@
 // tapped (X's own path); the cover goes once X's viewer is up. Swipes steeper than 45° stay X's (closing the
 // viewer). Near the end of what the timeline has loaded, it asks for the next page (by scrolling it to its
 // bottom, as a person would).
-// "Include reposts" (media_swipe_include_reposts) adds the account's reposts and the posts it quotes.
+// From the viewer opened anywhere else (the home timeline, a post, search), the same swipe goes to the poster's
+// media: under the cover, the poster's profile opens, and the post after the one on screen there (or its first
+// post with media) is opened; from there on it is the profile swipe.
+// Settings (iOS only, "Media viewer swipes"): media_swipe_profile, media_swipe_timeline, and
+// media_swipe_include_reposts, which adds the account's reposts and the posts it quotes.
 //
 // Nothing is kept but the post on screen: the order is read from the timeline at each swipe.
 #import <UIKit/UIKit.h>
@@ -25,6 +29,8 @@
 @end
 
 static NSString *const PMSWRepostsKey = @"media_swipe_include_reposts";
+static NSString *const PMSWProfileKey = @"media_swipe_profile";
+static NSString *const PMSWTimelineKey = @"media_swipe_timeline";
 
 static id PMSWValue(id obj, NSString *key) {
     if (!obj || obj == NSNull.null || ![obj respondsToSelector:NSSelectorFromString(key)]) return nil;
@@ -181,6 +187,9 @@ static NSArray<PMSWPost *> *PMSWPosts(UIViewController *timeline, long long owne
 @property (nonatomic, copy) void (^onViewer)(void);  // X's viewer for the next post is up
 @property (nonatomic, strong) PMSWSwipe *swipe;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *images;  // the neighbours' photos
+// Opened outside a profile: a swipe goes to the poster's profile (`timeline` is where the viewer was opened).
+@property (nonatomic) BOOL fromElsewhere;
+@property (nonatomic, strong) id author, account;
 @end
 
 static PMSWSession *gPMSWSession;
@@ -368,6 +377,28 @@ static CGFloat PMSWRubber(CGFloat d, CGFloat w) {
     return copysign((1 - 1 / (a * 0.55 / MAX(w, 1) + 1)) * w, d);
 }
 
+/// On the page while the poster's profile opens: a spinner over their @name.
+static UIView *PMSWWaiting(UIView *page, id author) {
+    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    spinner.color = UIColor.whiteColor;
+    [spinner startAnimating];
+    UILabel *name = [UILabel new];
+    NSString *handle = [PMSWValue(author, @"username") description] ?: [PMSWValue(author, @"screenName") description];
+    name.text = handle.length ? [@"@" stringByAppendingString:handle] : nil;
+    name.textColor = [UIColor colorWithWhite:1 alpha:0.7];
+    name.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[ spinner, name ]];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.alignment = UIStackViewAlignmentCenter;
+    stack.spacing = 10;
+    [stack sizeToFit];
+    CGSize size = [stack systemLayoutSizeFittingSize:UILayoutFittingCompressedSize];
+    stack.frame = CGRectMake(0, 0, size.width, size.height);
+    stack.center = CGPointMake(CGRectGetMidX(page.bounds), CGRectGetMidY(page.bounds));
+    [page addSubview:stack];
+    return stack;
+}
+
 /// One swipe: the cover over the screen, the viewer's still and the next post's page in it.
 @interface PMSWSwipe : NSObject
 @property (nonatomic) NSInteger step;  // 1: next post, -1: previous
@@ -380,6 +411,8 @@ static CGFloat PMSWRubber(CGFloat d, CGFloat w) {
 @property (nonatomic) CGFloat offset;
 @property (nonatomic) CGRect area, tallArea;  // where X lays out media (a tall photo: tallArea)
 @property (nonatomic) BOOL video;
+@property (nonatomic) BOOL toProfile;  // the next post is found once the poster's profile is open
+@property (nonatomic, strong) UIView *waiting;  // shown on that page meanwhile
 @property (nonatomic) BOOL letGo, slid, ready, done, failed;
 @end
 
@@ -422,6 +455,17 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
     PMSWLog([NSString stringWithFormat:@"attached to %@ (post %lld, %ld media)", NSStringFromClass(viewer.class), self.statusID, (long)self.mediaCount]);
 }
 
+/// Readies the page for the next post: where X will lay its photo or video out.
+- (void)lay:(PMSWSwipe *)sw {
+    UIView *root = self.viewer.view ?: sw.stage;
+    sw.video = PMSWIsVideo(sw.next.status, sw.index);
+    NSInteger lines = sw.video ? 0 : PMSWCaptionLines(sw.next.status, sw.stage.bounds.size.width - 16);
+    sw.area = PMSWMediaArea(root, sw.stage, sw.video, NO, lines);
+    sw.tallArea = PMSWMediaArea(root, sw.stage, sw.video, YES, lines);
+    PMSWLog([NSString stringWithFormat:@"swipe to post %lld: %@, %ld text lines", sw.next.statusID, sw.video ? @"video" : @"photo", (long)lines]);
+    [self place:sw];
+}
+
 /// The next post's photo (a video's still), placed where X will show it.
 - (void)place:(PMSWSwipe *)sw {
     CGSize size = sw.photo.image.size;
@@ -435,7 +479,7 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
 /// The post `step` posts away from the one on screen (nil: none loaded), asking for more near the end.
 - (PMSWPost *)postAt:(NSInteger)step {
     UIViewController *timeline = self.timeline;
-    if (!timeline) return nil;
+    if (!timeline || self.fromElsewhere) return nil;
     BOOL reposts = [PikoDefaults() boolForKey:PMSWRepostsKey];
     NSMutableArray<PMSWPost *> *posts = [NSMutableArray array];
     for (PMSWPost *p in PMSWPosts(timeline, self.owner))
@@ -542,6 +586,7 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
     PMSWSwipe *sw = [PMSWSwipe new];
     sw.step = step;
     sw.next = [self postAt:step];
+    sw.toProfile = self.fromElsewhere;
     sw.index = sw.next ? (step > 0 ? 0 : sw.next.mediaCount - 1) : 0;
     sw.key = sw.next ? PMSWKey(sw.next.statusID, sw.index) : nil;
 
@@ -561,7 +606,7 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
     sw.stage = stage;
     sw.picture = shot;
 
-    if (sw.next) {
+    if (sw.next || sw.toProfile) {
         UIColor *back = viewer.view.backgroundColor;
         if (!back || CGColorGetAlpha(back.CGColor) < 1) back = UIColor.blackColor;
         CGFloat w = stage.bounds.size.width;
@@ -570,18 +615,14 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
         UIImageView *photo = [[UIImageView alloc] init];
         photo.contentMode = UIViewContentModeScaleAspectFit;
         photo.clipsToBounds = YES;
-        photo.image = self.images[sw.key];
+        photo.image = sw.key ? self.images[sw.key] : nil;
         [page addSubview:photo];
-        sw.video = PMSWIsVideo(sw.next.status, sw.index);
-        NSInteger lines = sw.video ? 0 : PMSWCaptionLines(sw.next.status, stage.bounds.size.width - 16);
-        sw.area = PMSWMediaArea(viewer.view, stage, sw.video, NO, lines);
-        sw.tallArea = PMSWMediaArea(viewer.view, stage, sw.video, YES, lines);
-        PMSWLog([NSString stringWithFormat:@"swipe to post %lld: %@, %ld text lines", sw.next.statusID, sw.video ? @"video" : @"photo", (long)lines]);
         page.transform = CGAffineTransformMakeTranslation(step > 0 ? w : -w, 0);
         [stage addSubview:page];
         sw.page = page;
         sw.photo = photo;
-        [self place:sw];
+        if (sw.next) [self lay:sw];
+        else sw.waiting = PMSWWaiting(page, self.author);
     }
     cover.hidden = NO;
     self.swipe = sw;
@@ -610,7 +651,7 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
         [self turn:sw speed:speed];
         return;
     }
-    BOOL wantedMore = !cancelled && !sw.next && sw.step > 0 && (along > 40 || speed > 400);
+    BOOL wantedMore = !cancelled && !sw.next && !sw.toProfile && sw.step > 0 && (along > 40 || speed > 400);
     UISpringTimingParameters *spring = [[UISpringTimingParameters alloc] initWithDampingRatio:1.0];
     UIViewPropertyAnimator *back = [[UIViewPropertyAnimator alloc] initWithDuration:0.32 timingParameters:spring];
     [back addAnimations:^{
@@ -655,9 +696,9 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
     dispatch_async(dispatch_get_main_queue(), ^{
         typeof(self) s = weakSelf;
         if (!s) return;
-        void (^open)(void) = ^{
+        void (^openPost)(void) = ^{
             typeof(self) s2 = weakSelf;
-            T1StatusPhotoVideoForwardView *media = s2 ? [s2 find:sw.next] : nil;
+            T1StatusPhotoVideoForwardView *media = s2 && sw.next ? [s2 find:sw.next] : nil;
             if (!media) {
                 PMSWLog(@"next post not found");
                 sw.failed = sw.ready = YES;
@@ -669,21 +710,27 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
                 if ([image isKindOfClass:UIImage.class]) {
                     sw.photo.image = image;
                     [s2 place:sw];
+                    sw.photo.alpha = 0;
+                    [UIView animateWithDuration:0.15 animations:^{ sw.photo.alpha = 1; }];
                 }
             }
             s2.onViewer = ^{
                 sw.ready = YES;
                 [weakSelf settle:sw];
             };
-            UIViewController *old = s2.viewer;
+            UIViewController *old = PMSWTop(media.window);
             [s2 tap:media post:sw.next index:sw.index];
             [s2 follow:sw from:old last:CGRectNull tries:100];
         };
+        void (^open)(void) = sw.toProfile ? ^{
+            [weakSelf openProfileFor:sw then:openPost];
+        } : openPost;
         if (s.viewer) [s close:s.viewer then:open];
         else open();
     });
     // Should X not open it, the cover still goes.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    double wait = sw.toProfile ? 8 : 3;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         sw.slid = sw.ready = YES;
         [weakSelf settle:sw];
     });
@@ -772,6 +819,83 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
     } completion:^(BOOL finished) {
         cover.hidden = YES;  // the block holds the window until here
     }];
+}
+
+#pragma mark To the poster's profile
+
+/// Opens the poster's profile (without animation, under the cover), waits for its posts, and picks the post to
+/// open there: the one after the post the viewer showed, or the profile's first post with media.
+- (void)openProfileFor:(PMSWSwipe *)sw then:(void (^)(void))then {
+    UINavigationController *nav = self.timeline.navigationController;
+    Class factory = objc_getClass("T1ProfileViewControllerFactory");
+    SEL make = NSSelectorFromString(@"profileViewControllerForUser:account:sourceNavigationMetadata:");
+    UIViewController *profile = nil;
+    @try {
+        if (nav && self.author && self.account && [factory respondsToSelector:make])
+            profile = ((id (*)(id, SEL, id, id, id))objc_msgSend)(factory, make, self.author, self.account, nil);
+    } @catch (NSException *e) {
+        PMSWLog([@"profile failed: " stringByAppendingString:e.reason ?: e.name]);
+    }
+    if (![profile isKindOfClass:UIViewController.class]) {
+        PMSWLog(@"no profile to open");
+        then();  // no post: the cover goes
+        return;
+    }
+    PMSWLog([NSString stringWithFormat:@"opening profile of %lld", self.owner]);
+    [nav pushViewController:profile animated:NO];
+    [self waitForPosts:sw profile:profile then:then last:-1 tries:80];
+}
+
+/// The posts timeline a profile shows, once it has loaded some posts with media.
+static UIViewController *PMSWProfileTimeline(UIViewController *vc, long long owner) {
+    Class timelineClass = objc_getClass("TFNItemsDataViewController");
+    if (timelineClass && [vc isKindOfClass:timelineClass] && vc.isViewLoaded && vc.view.window && PMSWPosts(vc, owner).count) return vc;
+    for (UIViewController *c in vc.childViewControllers) {
+        UIViewController *found = PMSWProfileTimeline(c, owner);
+        if (found) return found;
+    }
+    return nil;
+}
+
+- (void)waitForPosts:(PMSWSwipe *)sw profile:(UIViewController *)profile then:(void (^)(void))then last:(NSInteger)last tries:(int)tries {
+    if (sw.done) return;
+    UIViewController *timeline = PMSWProfileTimeline(profile, self.owner);
+    NSArray<PMSWPost *> *posts = timeline ? PMSWPosts(timeline, self.owner) : nil;
+    BOOL reposts = [PikoDefaults() boolForKey:PMSWRepostsKey];
+    NSMutableArray<PMSWPost *> *list = [NSMutableArray array];
+    for (PMSWPost *p in posts)
+        if (reposts || !p.fromOthers || p.statusID == self.statusID) [list addObject:p];
+    NSInteger at = -1;
+    for (NSUInteger i = 0; i < list.count; i++)
+        if (list[i].statusID == self.statusID) at = (NSInteger)i;
+    // Settled: the post is there, or what has loaded holds still (the first page is in).
+    BOOL settled = list.count && (at >= 0 || (NSInteger)list.count == last);
+    if (!settled && tries > 1) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf waitForPosts:sw profile:profile then:then last:(NSInteger)list.count tries:tries - 1];
+        });
+        return;
+    }
+    PMSWPost *next = nil;
+    if (list.count) {
+        NSInteger target = at >= 0 ? at + sw.step : 0;
+        next = list[target >= 0 && target < (NSInteger)list.count ? target : MAX(at, 0)];
+    }
+    PMSWLog([NSString stringWithFormat:@"profile has %lu posts with media (post on screen %@): opening %lld", (unsigned long)list.count,
+                                       at >= 0 ? @"found" : @"not found", next.statusID]);
+    if (next) {
+        // From here on it is the profile's swipe.
+        self.timeline = timeline;
+        self.fromElsewhere = NO;
+        sw.next = next;
+        sw.index = sw.step > 0 || at < 0 ? 0 : next.mediaCount - 1;
+        sw.key = PMSWKey(next.statusID, sw.index);
+        [sw.waiting removeFromSuperview];
+        sw.photo.image = self.images[sw.key];
+        [self lay:sw];
+    }
+    then();
 }
 
 /// Closes X's viewer at once, as its close button does (presented or pushed).
@@ -868,16 +992,45 @@ static void PMSWWatchForViewer(PMSWSession *session, UIWindow *window, UIViewCon
     });
 }
 
-/// A tap on media in a post: on a profile, the session that follows X's viewer (nil elsewhere).
+/// The signed-in account a view's screen belongs to.
+static id PMSWAccount(UIResponder *r) {
+    for (; r; r = r.nextResponder) {
+        id account = PMSWValue(r, @"account");
+        if ([NSStringFromClass([account class]) containsString:@"Account"]) return account;
+    }
+    return nil;
+}
+
+/// A tap on media in a post: the session that follows X's viewer, on a profile or (going to the poster's profile)
+/// anywhere else; nil when the setting for it is off.
 static PMSWSession *PMSWSessionFor(T1StatusPhotoVideoForwardView *view, NSInteger index) {
     if (PMSWFlag(view, @"isShowingAd", NO)) return nil;
     Class timelineClass = objc_getClass("TFNItemsDataViewController");
     UIViewController *timeline = timelineClass ? PMSWController(view, timelineClass) : nil;
     UIViewController *profile = timeline ? PMSWProfile(timeline) : nil;
-    if (!profile) return nil;
     id shown = PMSWShown(PMSWStatus(view.viewModel));
     long long sid = [PMSWValue(shown, @"statusID") longLongValue];
-    if (sid <= 0) return nil;
+    if (sid <= 0 || !timeline) return nil;
+    if (!profile) {
+        if (![PikoDefaults() boolForKey:PMSWTimelineKey]) return nil;
+        id author = PMSWValue(shown, @"fromUser");
+        id account = PMSWAccount(view);
+        long long owner = [PMSWValue(shown, @"fromUserID") longLongValue];
+        NSInteger count = PMSWMediaCount(shown);
+        PMSWLog([NSString stringWithFormat:@"tap on post %lld in %@ (poster %lld)%@", sid, NSStringFromClass(timeline.class), owner,
+                                           author && account && count ? @"" : @": no poster or account"]);
+        if (!author || !account || owner <= 0 || count <= 0) return nil;
+        PMSWSession *s = [PMSWSession new];
+        s.timeline = timeline;
+        s.owner = owner;
+        s.statusID = sid;
+        s.mediaCount = count;
+        s.fromElsewhere = YES;
+        s.author = author;
+        s.account = account;
+        return s;
+    }
+    if (![PikoDefaults() boolForKey:PMSWProfileKey]) return nil;
     long long owner = [PMSWValue(PMSWValue(profile, @"profileViewControllerUserContext"), @"userID") longLongValue];
     PMSWPost *post = nil;
     for (PMSWPost *p in PMSWPosts(timeline, owner))
@@ -912,3 +1065,7 @@ static PMSWSession *PMSWSessionFor(T1StatusPhotoVideoForwardView *view, NSIntege
     if (session && window) PMSWWatchForViewer(session, window, before, 20);
 }
 %end
+
+%ctor {
+    [PikoDefaults() registerDefaults:@{PMSWProfileKey : @YES, PMSWTimelineKey : @YES, PMSWRepostsKey : @NO}];
+}
