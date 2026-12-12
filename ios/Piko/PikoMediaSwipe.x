@@ -158,7 +158,10 @@ static NSArray<PMSWPost *> *PMSWPosts(UIViewController *timeline, long long owne
 @property (nonatomic) CFAbsoluteTime lastLoadAt;
 @property (nonatomic, copy) void (^onViewer)(void);  // X's viewer for the next post is up
 @property (nonatomic, strong) PMSWSwipe *swipe;
-@property (nonatomic) CGFloat photoMidY;  // where X's viewer centres a photo, in the window (0: not seen yet)
+// How X's viewer places a photo: fitted into its media view (in the window), with the space left over split
+// `photoAlign` above, the rest below (X keeps photos high, clear of the post's text).
+@property (nonatomic) CGRect photoFrame;
+@property (nonatomic) CGFloat photoAlign;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *images;  // the neighbours' photos
 @end
 
@@ -238,6 +241,31 @@ static CGRect PMSWDrawnRect(UIImageView *v, UIView *into) {
         b = CGRectMake(CGRectGetMidX(b) - fit.width / 2, CGRectGetMidY(b) - fit.height / 2, fit.width, fit.height);
     }
     return [into convertRect:b fromView:v];
+}
+
+/// X's media view in its viewer (photo or video), the largest one on screen.
+static UIView *PMSWMediaView(UIView *root) {
+    Class cls = objc_getClass("T1ImmersivePlayerView");
+    if (!cls || !root.window) return nil;
+    UIView *best = nil;
+    CGFloat bestArea = 0;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if (v.hidden || v.alpha < 0.01) continue;
+        if ([v isKindOfClass:cls]) {
+            CGRect seen = CGRectIntersection([v convertRect:v.bounds toView:nil], v.window.bounds);
+            CGFloat area = CGRectIsNull(seen) ? 0 : seen.size.width * seen.size.height;
+            if (area > bestArea) {
+                bestArea = area;
+                best = v;
+            }
+            continue;
+        }
+        [stack addObjectsFromArray:v.subviews];
+    }
+    return best;
 }
 
 /// Where X's viewer fits a photo (the zoom area around its photo), in `into`'s coordinates.
@@ -331,24 +359,34 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
 
 /// Notes where X's viewer centres its photo, so the next post's photo comes in at the same place.
 - (void)learnPhotoPlace {
-    UIImageView *photo = PMSWLargestImage(self.viewer.view);
+    UIView *media = PMSWMediaView(self.viewer.view);
+    UIImageView *photo = PMSWLargestImage(media ?: self.viewer.view);
     if (!photo) return;
-    CGRect r = PMSWDrawnRect(photo, nil);
-    if (r.size.height > 40) self.photoMidY = CGRectGetMidY(r);
+    // Without X's media view (another X version): the zoom area around the photo.
+    CGRect frame = media ? [media convertRect:media.bounds toView:nil] : PMSWPhotoArea(self.viewer.view, photo.window);
+    CGRect drawn = PMSWDrawnRect(photo, nil);
+    if (frame.size.height < 100 || drawn.size.height < 40) return;
+    self.photoFrame = frame;
+    CGFloat spare = frame.size.height - drawn.size.height;
+    if (spare > 24) self.photoAlign = MIN(MAX((CGRectGetMinY(drawn) - CGRectGetMinY(frame)) / spare, 0), 1);
+    PMSWLog([NSString stringWithFormat:@"photo place: media %@, photo %@, align %.2f", NSStringFromCGRect(frame),
+                                       NSStringFromCGRect(drawn), self.photoAlign]);
 }
 
-/// The next post's photo, fitted as X fits it.
+/// The next post's photo, placed as X places it.
 - (void)place:(PMSWSwipe *)sw {
     CGSize size = sw.photo.image.size;
-    CGRect area = sw.area;
+    BOOL learnt = !CGRectIsEmpty(self.photoFrame);
+    CGRect area = learnt ? [sw.stage convertRect:self.photoFrame fromView:nil] : sw.area;
     if (size.width <= 0 || size.height <= 0 || CGRectIsEmpty(area)) {
         sw.photo.frame = area;
         return;
     }
     CGFloat k = MIN(area.size.width / size.width, area.size.height / size.height);
     CGSize fit = CGSizeMake(size.width * k, size.height * k);
-    CGFloat midY = self.photoMidY > 0 ? [sw.stage convertPoint:CGPointMake(0, self.photoMidY) fromView:nil].y : CGRectGetMidY(area);
-    sw.photo.frame = CGRectMake(CGRectGetMidX(area) - fit.width / 2, midY - fit.height / 2, fit.width, fit.height);
+    CGFloat align = learnt ? (self.photoAlign > 0 ? self.photoAlign : 0.25) : 0.5;
+    CGFloat top = CGRectGetMinY(area) + (area.size.height - fit.height) * align;
+    sw.photo.frame = CGRectMake(CGRectGetMidX(area) - fit.width / 2, top, fit.width, fit.height);
 }
 
 #pragma mark Posts around
