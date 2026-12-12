@@ -101,7 +101,7 @@ static NSInteger PMSWCaptionLines(id status, CGFloat width) {
     text = [link stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0, text.length) withTemplate:@""];
     text = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     if (!text.length) return 0;
-    UIFont *font = [UIFont systemFontOfSize:15];
+    UIFont *font = [UIFont systemFontOfSize:14];
     CGRect r = [text boundingRectWithSize:CGSizeMake(width, CGFLOAT_MAX) options:NSStringDrawingUsesLineFragmentOrigin
                                attributes:@{NSFontAttributeName : font} context:nil];
     return MAX(1, (NSInteger)lround(r.size.height / font.lineHeight));
@@ -288,9 +288,12 @@ static CGRect PMSWDrawnVideo(UIView *root) {
     return best;
 }
 
-/// Where X's viewer lays out media, in `into`'s coordinates. A video gets the screen above the bottom bar; a
-/// photo the space between the top bar and the post's text above the reply bar (more text, higher photo).
-static CGRect PMSWMediaArea(UIView *root, UIView *into, BOOL video, NSInteger lines) {
+/// Where X's viewer lays out media, in `into`'s coordinates (measured on X 11.x):
+/// - a video: the screen above the bottom bar;
+/// - a photo that leaves room for the post's text: between the top bar and that text, which ends 76 pt above the
+///   bottom bar and grows 17 pt a line (two at most), so more text lifts the photo;
+/// - a taller photo (`tall`): X tucks the text away and centres the photo lower, in the screen above the bar.
+static CGRect PMSWMediaArea(UIView *root, UIView *into, BOOL video, BOOL tall, NSInteger lines) {
     UIWindow *window = root.window ?: into.window;
     if (!window) return into.bounds;
     CGFloat bar = window.safeAreaInsets.bottom + 49;
@@ -305,14 +308,16 @@ static CGRect PMSWMediaArea(UIView *root, UIView *into, BOOL video, NSInteger li
         }
         [stack addObjectsFromArray:v.subviews];
     }
-    CGRect area = window.bounds;
-    area.size.height -= bar;
+    CGFloat barTop = window.bounds.size.height - bar, top = 0;
     if (!video) {
-        CGFloat top = window.safeAreaInsets.top + 44;
-        CGFloat bottom = CGRectGetMaxY(area) - 63 - 28 * MIN(MAX(lines - 1, 0), 3);
-        area = CGRectMake(0, top, area.size.width, MAX(bottom - top, area.size.height / 2));
+        CGFloat text = 52.8 + 17 * MIN(MAX(lines, 0), 2);
+        if (tall) top = window.safeAreaInsets.top - 19;
+        else {
+            top = window.safeAreaInsets.top + 60;
+            barTop = MAX(barTop - 76 - text, top + 100);
+        }
     }
-    return [into convertRect:area fromView:window];
+    return [into convertRect:CGRectMake(0, top, window.bounds.size.width, barTop - top) fromView:window];
 }
 
 /// Where X will show its photo, in the window, read from its zoom view's own layout (so not thrown off while X's
@@ -331,12 +336,12 @@ static CGRect PMSWLaidOutPhoto(UIView *root) {
     return CGRectNull;
 }
 
-/// Where X puts media of `size` in `area`: fitted, or filling it when that crops little (as a 9:16 photo).
-static CGRect PMSWPlaceIn(CGSize size, CGRect area) {
+/// Where X puts media of `size` in `area`: fitted, or for a video filling it when that crops little (as 9:16).
+static CGRect PMSWPlaceIn(CGSize size, CGRect area, BOOL video) {
     if (size.width <= 0 || size.height <= 0 || CGRectIsEmpty(area)) return area;
     CGFloat fit = MIN(area.size.width / size.width, area.size.height / size.height);
     CGFloat fill = MAX(area.size.width / size.width, area.size.height / size.height);
-    CGFloat k = fit / fill > 0.88 ? fill : fit;
+    CGFloat k = video && fit / fill > 0.88 ? fill : fit;
     CGSize s = CGSizeMake(size.width * k, size.height * k);
     return CGRectMake(CGRectGetMidX(area) - s.width / 2, CGRectGetMidY(area) - s.height / 2, s.width, s.height);
 }
@@ -373,7 +378,8 @@ static CGFloat PMSWRubber(CGFloat d, CGFloat w) {
 @property (nonatomic, strong) UIView *stage, *picture, *page;
 @property (nonatomic, strong) UIImageView *photo;
 @property (nonatomic) CGFloat offset;
-@property (nonatomic) CGRect area;  // where X lays out media
+@property (nonatomic) CGRect area, tallArea;  // where X lays out media (a tall photo: tallArea)
+@property (nonatomic) BOOL video;
 @property (nonatomic) BOOL letGo, slid, ready, done, failed;
 @end
 
@@ -418,7 +424,10 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
 
 /// The next post's photo (a video's still), placed where X will show it.
 - (void)place:(PMSWSwipe *)sw {
-    sw.photo.frame = PMSWPlaceIn(sw.photo.image.size, sw.area);
+    CGSize size = sw.photo.image.size;
+    CGFloat high = size.width > 0 ? sw.area.size.width * size.height / size.width : 0;
+    BOOL tall = !sw.video && high > sw.area.size.height * 0.91;  // X then tucks the post's text away
+    sw.photo.frame = PMSWPlaceIn(size, tall ? sw.tallArea : sw.area, sw.video);
 }
 
 #pragma mark Posts around
@@ -563,8 +572,11 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
         photo.clipsToBounds = YES;
         photo.image = self.images[sw.key];
         [page addSubview:photo];
-        BOOL video = PMSWIsVideo(sw.next.status, sw.index);
-        sw.area = PMSWMediaArea(viewer.view, stage, video, video ? 0 : PMSWCaptionLines(sw.next.status, stage.bounds.size.width - 32));
+        sw.video = PMSWIsVideo(sw.next.status, sw.index);
+        NSInteger lines = sw.video ? 0 : PMSWCaptionLines(sw.next.status, stage.bounds.size.width - 16);
+        sw.area = PMSWMediaArea(viewer.view, stage, sw.video, NO, lines);
+        sw.tallArea = PMSWMediaArea(viewer.view, stage, sw.video, YES, lines);
+        PMSWLog([NSString stringWithFormat:@"swipe to post %lld: %@, %ld text lines", sw.next.statusID, sw.video ? @"video" : @"photo", (long)lines]);
         page.transform = CGAffineTransformMakeTranslation(step > 0 ? w : -w, 0);
         [stage addSubview:page];
         sw.page = page;
@@ -681,7 +693,7 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
 /// so it is in place before the cover goes. X first zooms its photo in from the post, so only a photo centred
 /// across the screen and holding still counts.
 - (void)follow:(PMSWSwipe *)sw from:(UIViewController *)old last:(CGRect)last tries:(int)tries {
-    if (sw.done || tries <= 0 || !sw.photo.image || PMSWIsVideo(sw.next.status, sw.index)) return;
+    if (sw.done || tries <= 0 || !sw.photo.image || sw.video) return;
     UIViewController *top = PMSWTop(self.timeline.view.window);
     CGRect r = top && top != old ? PMSWLaidOutPhoto(top.view) : CGRectNull;
     CGFloat w = sw.stage.bounds.size.width;
