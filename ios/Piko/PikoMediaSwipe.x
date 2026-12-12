@@ -18,6 +18,7 @@
 @interface T1StatusPhotoVideoForwardView : UIView
 @property (readonly, nonatomic) id viewModel;
 - (void)_t1_mediaTapActionAtIndex:(unsigned long long)index;
+- (id)imageAtIndex:(long long)index;
 @end
 
 static NSString *const PMSWRepostsKey = @"media_swipe_include_reposts";
@@ -128,6 +129,7 @@ static NSArray<PMSWPost *> *PMSWPosts(UIViewController *timeline, long long owne
 @property (nonatomic, weak) UIPanGestureRecognizer *pan;
 @property (nonatomic) BOOL moving;
 @property (nonatomic) CFAbsoluteTime lastLoadAt;
+@property (nonatomic, copy) void (^onViewer)(void);  // X's viewer for the next post is up
 @end
 
 static PMSWSession *gPMSWSession;
@@ -190,6 +192,9 @@ static UIViewController *PMSWAnswering(UIViewController *vc, NSString *name, int
 
 - (void)attachTo:(UIViewController *)viewer {
     self.viewer = viewer;
+    void (^ready)(void) = self.onViewer;
+    self.onViewer = nil;
+    if (ready) ready();
     if (self.pan.view == viewer.view) return;
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panned:)];
     pan.delegate = self;
@@ -252,12 +257,17 @@ static UIViewController *PMSWAnswering(UIViewController *vc, NSString *name, int
         return;
     }
     PMSWPost *next = posts[target];
+    NSInteger index = step > 0 ? 0 : next.mediaCount - 1;
     self.moving = YES;
 
-    // A picture of the viewer, above everything, slides away once X shows the next post under it.
+    // A cover above everything: the viewer's picture slides out and the next post's photo slides in at once,
+    // while X closes its viewer and opens the next one under it; the cover goes once that one is up.
     UIWindow *window = viewer.view.window;
     UIView *picture = [window snapshotViewAfterScreenUpdates:NO];
+    UIColor *back = viewer.view.backgroundColor ?: UIColor.blackColor;
+    if (CGColorGetAlpha(back.CGColor) < 1) back = UIColor.blackColor;
     UIWindow *cover = nil;
+    UIView *stage = nil;
     if (picture && window.windowScene) {
         cover = [[UIWindow alloc] initWithWindowScene:window.windowScene];
         cover.frame = window.frame;
@@ -267,30 +277,68 @@ static UIViewController *PMSWAnswering(UIViewController *vc, NSString *name, int
         UIViewController *holder = [UIViewController new];
         holder.view.backgroundColor = UIColor.clearColor;
         cover.rootViewController = holder;
-        picture.frame = holder.view.bounds;
-        [holder.view addSubview:picture];
+        stage = holder.view;
+        picture.frame = stage.bounds;
+        [stage addSubview:picture];
         cover.hidden = NO;
     }
+
     __weak typeof(self) weakSelf = self;
-    void (^finish)(BOOL) = ^(BOOL opened) {
+    __block BOOL slid = !cover, ready = NO, done = NO;
+    void (^finish)(void) = ^{
         typeof(self) s = weakSelf;
+        if (done || !slid || !ready) return;
+        done = YES;
         s.moving = NO;
+        s.onViewer = nil;
         if (!cover) return;
-        CGFloat w = cover.bounds.size.width;
-        [UIView animateWithDuration:opened ? 0.28 : 0.2 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
-            if (opened) picture.transform = CGAffineTransformMakeTranslation(step > 0 ? -w : w, 0);
-            else picture.alpha = 0;
-        } completion:^(BOOL done) {
+        [UIView animateWithDuration:0.15 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+            stage.alpha = 0;
+        } completion:^(BOOL finished) {
             cover.hidden = YES;  // the block holds the window until here
         }];
     };
+
     [self close:viewer then:^{
         typeof(self) s = weakSelf;
-        BOOL opened = [s open:next index:step > 0 ? 0 : next.mediaCount - 1];
-        if (!opened) PMSWLog(@"next post not opened");
-        // X's own opening animation runs under the picture.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((opened ? 0.45 : 0.05) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            finish(opened);
+        T1StatusPhotoVideoForwardView *media = s ? [s find:next] : nil;
+        if (!media) {
+            PMSWLog(@"next post not found");
+            slid = ready = YES;
+            finish();
+            return;
+        }
+        if (cover) {
+            // The next post's photo as X's viewer will show it: fitted to the screen, on the viewer's colour.
+            CGFloat w = stage.bounds.size.width;
+            UIView *page = [[UIView alloc] initWithFrame:stage.bounds];
+            page.backgroundColor = back;
+            id image = [media respondsToSelector:@selector(imageAtIndex:)] ? [media imageAtIndex:index] : nil;
+            if ([image isKindOfClass:UIImage.class]) {
+                UIImageView *iv = [[UIImageView alloc] initWithFrame:UIEdgeInsetsInsetRect(page.bounds, window.safeAreaInsets)];
+                iv.image = image;
+                iv.contentMode = UIViewContentModeScaleAspectFit;
+                [page addSubview:iv];
+            }
+            page.transform = CGAffineTransformMakeTranslation(step > 0 ? w : -w, 0);
+            [stage insertSubview:page belowSubview:picture];
+            [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+                picture.transform = CGAffineTransformMakeTranslation(step > 0 ? -w : w, 0);
+                page.transform = CGAffineTransformIdentity;
+            } completion:^(BOOL f) {
+                slid = YES;
+                finish();
+            }];
+        }
+        s.onViewer = ^{
+            ready = YES;
+            finish();
+        };
+        [s tap:media post:next index:index];
+        // Should X not open it, the cover still goes.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            slid = ready = YES;
+            finish();
         });
     }];
 }
@@ -317,55 +365,57 @@ static UIViewController *PMSWAnswering(UIViewController *vc, NSString *name, int
     then();
 }
 
-/// Shows a post in the profile's timeline and taps its media there, as a person would.
-- (BOOL)open:(PMSWPost *)post index:(NSInteger)index {
-    UIViewController *timeline = self.timeline;
-    UIScrollView *list = PMSWValue(timeline, @"dataViewIfLoaded");
-    if (!list) return NO;
+/// Shows a post in the profile's timeline and finds its media there.
+- (T1StatusPhotoVideoForwardView *)find:(PMSWPost *)post {
+    UIScrollView *list = PMSWValue(self.timeline, @"dataViewIfLoaded");
+    if (!list) return nil;
     NSIndexPath *path = post.path;
     UIView *cell = nil;
     @try {
         if ([list isKindOfClass:UITableView.class]) {
             UITableView *t = (UITableView *)list;
-            if (path.section >= t.numberOfSections || path.row >= [t numberOfRowsInSection:path.section]) return NO;
+            if (path.section >= t.numberOfSections || path.row >= [t numberOfRowsInSection:path.section]) return nil;
             [t scrollToRowAtIndexPath:path atScrollPosition:UITableViewScrollPositionMiddle animated:NO];
             [t layoutIfNeeded];
             cell = [t cellForRowAtIndexPath:path];
         } else if ([list isKindOfClass:UICollectionView.class]) {
             UICollectionView *c = (UICollectionView *)list;
             NSIndexPath *item = [NSIndexPath indexPathForItem:path.row inSection:path.section];
-            if (item.section >= c.numberOfSections || item.item >= [c numberOfItemsInSection:item.section]) return NO;
+            if (item.section >= c.numberOfSections || item.item >= [c numberOfItemsInSection:item.section]) return nil;
             [c scrollToItemAtIndexPath:item atScrollPosition:UICollectionViewScrollPositionCenteredVertically animated:NO];
             [c layoutIfNeeded];
             cell = [c cellForItemAtIndexPath:item];
         }
     } @catch (NSException *e) {
         PMSWLog([@"scroll failed: " stringByAppendingString:e.reason ?: e.name]);
-        return NO;
+        return nil;
     }
-    if (!cell) return NO;
+    if (!cell) return nil;
 
     Class media = objc_getClass("T1StatusPhotoVideoForwardView");
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:cell];
-    T1StatusPhotoVideoForwardView *found = nil;
-    while (stack.count && !found) {
+    while (stack.count) {
         UIView *v = stack.lastObject;
         [stack removeLastObject];
         if ([v isKindOfClass:media] && [PMSWValue(PMSWShown(PMSWStatus(((T1StatusPhotoVideoForwardView *)v).viewModel)), @"statusID") longLongValue] == post.statusID)
-            found = (T1StatusPhotoVideoForwardView *)v;
-        else
-            [stack addObjectsFromArray:v.subviews];
+            return (T1StatusPhotoVideoForwardView *)v;
+        [stack addObjectsFromArray:v.subviews];
     }
-    if (!found) return NO;
+    return nil;
+}
+
+/// Taps a post's media, as a person would: X opens its viewer.
+- (void)tap:(T1StatusPhotoVideoForwardView *)media post:(PMSWPost *)post index:(NSInteger)index {
     self.statusID = post.statusID;
     self.mediaCount = post.mediaCount;
     gPMSWReplaying = YES;
     @try {
-        [found _t1_mediaTapActionAtIndex:(unsigned long long)MAX(0, MIN(index, post.mediaCount - 1))];
+        [media _t1_mediaTapActionAtIndex:(unsigned long long)MAX(0, MIN(index, post.mediaCount - 1))];
+    } @catch (NSException *e) {
+        PMSWLog([@"tap failed: " stringByAppendingString:e.reason ?: e.name]);
     } @finally {
         gPMSWReplaying = NO;
     }
-    return YES;
 }
 
 @end
@@ -376,7 +426,7 @@ static UIViewController *PMSWAnswering(UIViewController *vc, NSString *name, int
 static void PMSWWatchForViewer(PMSWSession *session, UIWindow *window, UIViewController *before, int tries) {
     if (session != gPMSWSession || tries <= 0 || !window) return;
     UIViewController *top = PMSWTop(window);
-    if (top && top != before && !top.isBeingPresented) {
+    if (top && top != before && !top.isBeingPresented && !top.transitionCoordinator) {
         [session attachTo:top];
         return;
     }
@@ -426,6 +476,6 @@ static PMSWSession *PMSWSessionFor(T1StatusPhotoVideoForwardView *view) {
     UIWindow *window = ((UIView *)self).window;
     UIViewController *before = session && window ? PMSWTop(window) : nil;
     %orig;
-    if (session && window) PMSWWatchForViewer(session, window, before, 14);
+    if (session && window) PMSWWatchForViewer(session, window, before, 20);
 }
 %end
