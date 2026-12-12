@@ -85,6 +85,28 @@ static NSArray *PMSWMedia(id status) {
     return [media isKindOfClass:NSArray.class] ? media : nil;
 }
 
+/// Whether a post's photo is a video or GIF.
+static BOOL PMSWIsVideo(id status, NSInteger index) {
+    NSArray *media = PMSWMedia(status);
+    if (index < 0 || index >= (NSInteger)media.count) return NO;
+    NSInteger type = [PMSWValue(media[index], @"mediaType") integerValue];
+    return type == 2 || type == 3;
+}
+
+/// How many lines a post's text takes under its photo in X's viewer (roughly: links are shortened there).
+static NSInteger PMSWCaptionLines(id status, CGFloat width) {
+    NSString *text = [PMSWValue(status, @"text") description];
+    if (!text.length) return 0;
+    NSRegularExpression *link = [NSRegularExpression regularExpressionWithPattern:@"\\s*https?://\\S+" options:0 error:nil];
+    text = [link stringByReplacingMatchesInString:text options:0 range:NSMakeRange(0, text.length) withTemplate:@""];
+    text = [text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!text.length) return 0;
+    UIFont *font = [UIFont systemFontOfSize:15];
+    CGRect r = [text boundingRectWithSize:CGSizeMake(width, CGFLOAT_MAX) options:NSStringDrawingUsesLineFragmentOrigin
+                               attributes:@{NSFontAttributeName : font} context:nil];
+    return MAX(1, (NSInteger)lround(r.size.height / font.lineHeight));
+}
+
 static NSInteger PMSWMediaCount(id status) {
     return (NSInteger)PMSWMedia(status).count;
 }
@@ -266,8 +288,9 @@ static CGRect PMSWDrawnVideo(UIView *root) {
     return best;
 }
 
-/// Where X's viewer lays out media, in `into`'s coordinates: the screen above its bottom bar.
-static CGRect PMSWMediaArea(UIView *root, UIView *into) {
+/// Where X's viewer lays out media, in `into`'s coordinates. A video gets the screen above the bottom bar; a
+/// photo the space between the top bar and the post's text above the reply bar (more text, higher photo).
+static CGRect PMSWMediaArea(UIView *root, UIView *into, BOOL video, NSInteger lines) {
     UIWindow *window = root.window ?: into.window;
     if (!window) return into.bounds;
     CGFloat bar = window.safeAreaInsets.bottom + 49;
@@ -275,7 +298,6 @@ static CGRect PMSWMediaArea(UIView *root, UIView *into) {
     while (stack.count) {
         UIView *v = stack.lastObject;
         [stack removeLastObject];
-        if (v.hidden) continue;
         if ([NSStringFromClass(v.class) hasSuffix:@"BottomBarControls"]) {
             CGFloat h = v.bounds.size.height;
             if (h > 20 && h < window.bounds.size.height / 3) bar = h;
@@ -285,7 +307,28 @@ static CGRect PMSWMediaArea(UIView *root, UIView *into) {
     }
     CGRect area = window.bounds;
     area.size.height -= bar;
+    if (!video) {
+        CGFloat top = window.safeAreaInsets.top + 44;
+        CGFloat bottom = CGRectGetMaxY(area) - 63 - 28 * MIN(MAX(lines - 1, 0), 3);
+        area = CGRectMake(0, top, area.size.width, MAX(bottom - top, area.size.height / 2));
+    }
     return [into convertRect:area fromView:window];
+}
+
+/// Where X will show its photo, in the window, read from its zoom view's own layout (so not thrown off while X's
+/// viewer is still animating in); null until it is laid out.
+static CGRect PMSWLaidOutPhoto(UIView *root) {
+    UIImageView *img = PMSWLargestImage(root);
+    UIWindow *window = root.window;
+    if (!img || !window) return CGRectNull;
+    for (UIView *v = img.superview; v && v != root; v = v.superview)
+        if ([v isKindOfClass:UIScrollView.class]) {
+            UIScrollView *sv = (UIScrollView *)v;
+            if (!CGSizeEqualToSize(sv.bounds.size, window.bounds.size) || sv.zoomScale > sv.minimumZoomScale + 0.01) return CGRectNull;
+            CGRect r = PMSWDrawnRect(img, sv);
+            return CGRectOffset(r, -sv.bounds.origin.x, -sv.bounds.origin.y);
+        }
+    return CGRectNull;
 }
 
 /// Where X puts media of `size` in `area`: fitted, or filling it when that crops little (as a 9:16 photo).
@@ -520,7 +563,8 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
         photo.clipsToBounds = YES;
         photo.image = self.images[sw.key];
         [page addSubview:photo];
-        sw.area = PMSWMediaArea(viewer.view, stage);
+        BOOL video = PMSWIsVideo(sw.next.status, sw.index);
+        sw.area = PMSWMediaArea(viewer.view, stage, video, video ? 0 : PMSWCaptionLines(sw.next.status, stage.bounds.size.width - 32));
         page.transform = CGAffineTransformMakeTranslation(step > 0 ? w : -w, 0);
         [stage addSubview:page];
         sw.page = page;
@@ -619,7 +663,9 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
                 sw.ready = YES;
                 [weakSelf settle:sw];
             };
+            UIViewController *old = s2.viewer;
             [s2 tap:media post:sw.next index:sw.index];
+            [s2 follow:sw from:old tries:100];
         };
         if (s.viewer) [s close:s.viewer then:open];
         else open();
@@ -628,6 +674,27 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         sw.slid = sw.ready = YES;
         [weakSelf settle:sw];
+    });
+}
+
+/// While the page slides in: as soon as X's viewer for the next post has laid its photo out, ours drifts there,
+/// so it is in place before the cover goes.
+- (void)follow:(PMSWSwipe *)sw from:(UIViewController *)old tries:(int)tries {
+    if (sw.done || tries <= 0 || !sw.photo.image) return;
+    UIViewController *top = PMSWTop(self.timeline.view.window);
+    CGRect r = top && top != old ? PMSWLaidOutPhoto(top.view) : CGRectNull;
+    CGFloat w = sw.stage.bounds.size.width;
+    if (!CGRectIsNull(r) && r.size.width > w / 2) {
+        CGRect target = [sw.stage convertRect:r fromView:nil];  // the page lines up with the stage once slid
+        if (fabs(CGRectGetMinY(target) - CGRectGetMinY(sw.photo.frame)) > 0.5 || fabs(target.size.width - sw.photo.frame.size.width) > 0.5) {
+            PMSWLog([NSString stringWithFormat:@"follow: %@ -> %@%@", NSStringFromCGRect(sw.photo.frame), NSStringFromCGRect(target), sw.slid ? @" (after slide)" : @""]);
+            [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
+                             animations:^{ sw.photo.frame = target; } completion:nil];
+        }
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.02 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf follow:sw from:old tries:tries - 1];
     });
 }
 
@@ -643,12 +710,43 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
     if (!sw.failed && sw.photo.image) {
         CGRect drawn = PMSWDrawnVideo(self.viewer.view);
         if (!CGRectIsNull(drawn)) target = [sw.stage convertRect:drawn fromView:nil];
-        UIImageView *shown = CGRectIsNull(target) ? PMSWLargestImage(self.viewer.view) : nil;
-        if (shown) target = PMSWDrawnRect(shown, sw.stage);
+        CGRect photo = CGRectIsNull(target) ? PMSWLaidOutPhoto(self.viewer.view) : CGRectNull;
+        if (!CGRectIsNull(photo)) target = [sw.stage convertRect:photo fromView:nil];
     }
     // X still laying its photo out (far from where it settles): keep ours where it is.
     CGRect placed = sw.photo.frame;
     if (!CGRectIsNull(target) && fabs(CGRectGetMidY(target) - CGRectGetMidY(placed)) > placed.size.height / 2) target = CGRectNull;
+#ifdef PIKO_DEV
+    {
+        // What X lays its media out around, for working out its rule.
+        NSMutableString *info = [NSMutableString string];
+        UIView *root = self.viewer.view;
+        UIImageView *img = PMSWLargestImage(root);
+        for (UIView *v = img.superview; v && v != root; v = v.superview)
+            if ([v isKindOfClass:UIScrollView.class]) {
+                UIScrollView *sv = (UIScrollView *)v;
+                [info appendFormat:@" zoom %@ inset %@ adjusted %@ offset %@ content %@;", NSStringFromCGRect([sv convertRect:sv.bounds toView:nil]),
+                                   NSStringFromUIEdgeInsets(sv.contentInset), NSStringFromUIEdgeInsets(sv.adjustedContentInset),
+                                   NSStringFromCGPoint(sv.contentOffset), NSStringFromCGSize(sv.contentSize)];
+                break;
+            }
+        if (img) [info appendFormat:@" imageView %@ image %@;", NSStringFromCGRect([img convertRect:img.bounds toView:nil]), NSStringFromCGSize(img.image.size)];
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+        while (stack.count) {
+            UIView *v = stack.lastObject;
+            [stack removeLastObject];
+            NSString *name = NSStringFromClass(v.class);
+            for (NSString *want in @[ @"StatusPluginView", @"ReplyBarPluginView", @"BottomBarControls", @"VideoExtensionPluginView" ])
+                if ([name hasSuffix:want])
+                    [info appendFormat:@" %@ %@ a=%.2f h=%d;", want, NSStringFromCGRect([v convertRect:v.bounds toView:nil]), v.alpha, v.hidden];
+            [stack addObjectsFromArray:v.subviews];
+        }
+        NSString *text = [PMSWValue(sw.next.status, @"text") description];
+        [info appendFormat:@" text %lu chars, %lu lines", (unsigned long)text.length,
+                           (unsigned long)[text componentsSeparatedByString:@"\n"].count];
+        PMSWLog([@"layout:" stringByAppendingString:info]);
+    }
+#endif
     PMSWLog([NSString stringWithFormat:@"settled on post %lld%@%@ (placed %@, X shows %@)", self.statusID, sw.failed ? @" (failed)" : @"",
                                        timedOut ? @" (timed out)" : @"", NSStringFromCGRect(placed), NSStringFromCGRect(target)]);
     UIWindow *cover = sw.cover;
