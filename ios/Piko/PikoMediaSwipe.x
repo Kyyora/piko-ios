@@ -383,6 +383,37 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
     self.onViewer = nil;
     if (ready) ready();
     [self learnPhotoPlace:6];
+#ifdef PIKO_DEV
+    static BOOL dumped;
+    if (!dumped) {
+        dumped = YES;
+        UIView *root = viewer.view;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSMutableString *out = [NSMutableString stringWithString:@"viewer layout:\n"];
+            NSMutableArray *stack = [NSMutableArray arrayWithObject:@[ root, @0 ]];
+            int lines = 0;
+            while (stack.count && lines < 160) {
+                NSArray *e = stack.lastObject;
+                [stack removeLastObject];
+                UIView *v = e[0];
+                int depth = [e[1] intValue];
+                CGRect r = [v convertRect:v.bounds toView:nil];
+                if (v.hidden || r.size.width < 60 || r.size.height < 60) continue;
+                NSString *extra = @"";
+                if ([v isKindOfClass:UIImageView.class])
+                    extra = [NSString stringWithFormat:@" image=%@ mode=%ld", ((UIImageView *)v).image ? NSStringFromCGSize(((UIImageView *)v).image.size) : @"nil", (long)v.contentMode];
+                if (v.layer.contents) extra = [extra stringByAppendingString:@" layer-contents"];
+                for (CALayer *l in v.layer.sublayers)
+                    if (![l.delegate isKindOfClass:UIView.class]) extra = [extra stringByAppendingFormat:@" +%@%@", NSStringFromClass(l.class), NSStringFromCGRect(l.frame)];
+                [out appendFormat:@"%@%@ %@ a=%.2f%@\n", [@"" stringByPaddingToLength:MIN(depth, 30) withString:@" " startingAtIndex:0],
+                                  NSStringFromClass(v.class), NSStringFromCGRect(r), v.alpha, extra];
+                lines++;
+                for (UIView *sub in v.subviews.reverseObjectEnumerator) [stack addObject:@[ sub, @(depth + 1) ]];
+            }
+            PMSWLog(out);
+        });
+    }
+#endif
     [self prefetch];
     if (self.pan.view == viewer.view) return;
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panned:)];
@@ -404,18 +435,31 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
     if (self.showingVideo && !video) {
         // The video is not drawing yet (its still is shown meanwhile, placed otherwise): look again shortly.
         UIViewController *viewer = self.viewer;
+        PMSWLog(@"place: video not drawing yet");
         if (tries > 1 && viewer)
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 if (self.viewer == viewer && self.showingVideo) [self learnPhotoPlace:tries - 1];
             });
         return;
     }
-    UIImageView *photo = video ? nil : PMSWLargestImage(media ?: root);
+    UIImageView *photo = video ? nil : (PMSWLargestImage(media ?: root) ?: PMSWLargestImage(root));
     if (photo) drawn = PMSWDrawnRect(photo, nil);
-    if (CGRectIsNull(drawn) || drawn.size.height < 40) return;
+    if (CGRectIsNull(drawn) || drawn.size.height < 40) {
+        // X may still be loading the photo: look again shortly.
+        UIViewController *viewer = self.viewer;
+        PMSWLog([NSString stringWithFormat:@"place: nothing drawn yet (media view %@)", media ? @"found" : @"missing"]);
+        if (tries > 1 && viewer)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (self.viewer == viewer) [self learnPhotoPlace:tries - 1];
+            });
+        return;
+    }
     // Without X's media view (another X version): the zoom area around the photo.
     CGRect frame = media ? [media convertRect:media.bounds toView:nil] : (photo ? PMSWPhotoArea(root, root.window) : CGRectNull);
-    if (CGRectIsNull(frame) || frame.size.height < 100) return;
+    if (CGRectIsNull(frame) || frame.size.height < 100) {
+        PMSWLog([NSString stringWithFormat:@"place: no frame (media view %@, drawn %@)", media ? @"found" : @"missing", NSStringFromCGRect(drawn)]);
+        return;
+    }
     CGFloat spare = frame.size.height - drawn.size.height;
     CGFloat align = spare > 24 ? MIN(MAX((CGRectGetMinY(drawn) - CGRectGetMinY(frame)) / spare, 0), 1) : -1;
     if (video) {
