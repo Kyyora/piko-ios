@@ -158,6 +158,7 @@ static NSArray<PMSWPost *> *PMSWPosts(UIViewController *timeline, long long owne
 @property (nonatomic) CFAbsoluteTime lastLoadAt;
 @property (nonatomic, copy) void (^onViewer)(void);  // X's viewer for the next post is up
 @property (nonatomic, strong) PMSWSwipe *swipe;
+@property (nonatomic) CGFloat photoMidY;  // where X's viewer centres a photo, in the window (0: not seen yet)
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *images;  // the neighbours' photos
 @end
 
@@ -227,6 +228,18 @@ static UIImageView *PMSWLargestImage(UIView *root) {
     return best;
 }
 
+/// The part of an image view its image covers, in `into`'s coordinates.
+static CGRect PMSWDrawnRect(UIImageView *v, UIView *into) {
+    CGRect b = v.bounds;
+    CGSize size = v.image.size;
+    if (size.width > 0 && size.height > 0 && v.contentMode == UIViewContentModeScaleAspectFit) {
+        CGFloat k = MIN(b.size.width / size.width, b.size.height / size.height);
+        CGSize fit = CGSizeMake(size.width * k, size.height * k);
+        b = CGRectMake(CGRectGetMidX(b) - fit.width / 2, CGRectGetMidY(b) - fit.height / 2, fit.width, fit.height);
+    }
+    return [into convertRect:b fromView:v];
+}
+
 /// Where X's viewer fits a photo (the zoom area around its photo), in `into`'s coordinates.
 static CGRect PMSWPhotoArea(UIView *root, UIView *into) {
     UIView *photo = PMSWLargestImage(root);
@@ -272,6 +285,7 @@ static CGFloat PMSWRubber(CGFloat d, CGFloat w) {
 @property (nonatomic, strong) UIView *stage, *picture, *page;
 @property (nonatomic, strong) UIImageView *photo;
 @property (nonatomic) CGFloat offset;
+@property (nonatomic) CGRect area;  // where X fits photos
 @property (nonatomic) BOOL letGo, slid, ready, done, failed;
 @end
 
@@ -302,6 +316,7 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
     void (^ready)(void) = self.onViewer;
     self.onViewer = nil;
     if (ready) ready();
+    [self learnPhotoPlace];
     [self prefetch];
     if (self.pan.view == viewer.view) return;
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panned:)];
@@ -312,6 +327,28 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
     [viewer.view addGestureRecognizer:pan];
     self.pan = pan;
     PMSWLog([NSString stringWithFormat:@"attached to %@ (post %lld, %ld media)", NSStringFromClass(viewer.class), self.statusID, (long)self.mediaCount]);
+}
+
+/// Notes where X's viewer centres its photo, so the next post's photo comes in at the same place.
+- (void)learnPhotoPlace {
+    UIImageView *photo = PMSWLargestImage(self.viewer.view);
+    if (!photo) return;
+    CGRect r = PMSWDrawnRect(photo, nil);
+    if (r.size.height > 40) self.photoMidY = CGRectGetMidY(r);
+}
+
+/// The next post's photo, fitted as X fits it.
+- (void)place:(PMSWSwipe *)sw {
+    CGSize size = sw.photo.image.size;
+    CGRect area = sw.area;
+    if (size.width <= 0 || size.height <= 0 || CGRectIsEmpty(area)) {
+        sw.photo.frame = area;
+        return;
+    }
+    CGFloat k = MIN(area.size.width / size.width, area.size.height / size.height);
+    CGSize fit = CGSizeMake(size.width * k, size.height * k);
+    CGFloat midY = self.photoMidY > 0 ? [sw.stage convertPoint:CGPointMake(0, self.photoMidY) fromView:nil].y : CGRectGetMidY(area);
+    sw.photo.frame = CGRectMake(CGRectGetMidX(area) - fit.width / 2, midY - fit.height / 2, fit.width, fit.height);
 }
 
 #pragma mark Posts around
@@ -353,7 +390,10 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
                 if (!s) return;
                 if (s.images.count >= 8) [s.images removeAllObjects];
                 s.images[key] = image;
-                if ([s.swipe.key isEqualToString:key] && !s.swipe.photo.image) s.swipe.photo.image = image;
+                if ([s.swipe.key isEqualToString:key] && !s.swipe.photo.image) {
+                    s.swipe.photo.image = image;
+                    [s place:s.swipe];
+                }
             });
         }] resume];
     }
@@ -448,15 +488,17 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
         CGFloat w = stage.bounds.size.width;
         UIView *page = [[UIView alloc] initWithFrame:stage.bounds];
         page.backgroundColor = back;
-        UIImageView *photo = [[UIImageView alloc] initWithFrame:PMSWPhotoArea(viewer.view, stage)];
+        UIImageView *photo = [[UIImageView alloc] init];
         photo.contentMode = UIViewContentModeScaleAspectFit;
         photo.clipsToBounds = YES;
         photo.image = self.images[sw.key];
         [page addSubview:photo];
+        sw.area = PMSWPhotoArea(viewer.view, stage);
         page.transform = CGAffineTransformMakeTranslation(step > 0 ? w : -w, 0);
         [stage addSubview:page];
         sw.page = page;
         sw.photo = photo;
+        [self place:sw];
     }
     cover.hidden = NO;
     self.swipe = sw;
@@ -508,6 +550,8 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
 /// The page turns (carrying the finger's speed); under the cover, X's viewer opens the next post.
 - (void)turn:(PMSWSwipe *)sw speed:(CGFloat)speed {
     self.moving = YES;
+    sw.cover.userInteractionEnabled = YES;
+    PMSWLog([NSString stringWithFormat:@"turn %+ld to post %lld (media %ld)", (long)sw.step, sw.next.statusID, (long)sw.index]);
     CGFloat w = sw.stage.bounds.size.width, way = sw.step > 0 ? -1 : 1;
     CGFloat left = MAX(1, w - fabs(sw.offset));
     UISpringTimingParameters *spring = [[UISpringTimingParameters alloc] initWithDampingRatio:1.0
@@ -539,7 +583,10 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
             }
             if (!sw.photo.image) {
                 id image = [media respondsToSelector:@selector(imageAtIndex:)] ? [media imageAtIndex:sw.index] : nil;
-                if ([image isKindOfClass:UIImage.class]) sw.photo.image = image;
+                if ([image isKindOfClass:UIImage.class]) {
+                    sw.photo.image = image;
+                    [s2 place:sw];
+                }
             }
             s2.onViewer = ^{
                 sw.ready = YES;
@@ -561,11 +608,14 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
 - (void)settle:(PMSWSwipe *)sw {
     if (sw.done || !sw.slid || !sw.ready) return;
     sw.done = YES;
+    BOOL timedOut = self.onViewer != nil;
     if (self.swipe == sw) self.swipe = nil;
     self.moving = NO;
     self.onViewer = nil;
-    UIView *shown = sw.failed || !sw.photo.image ? nil : PMSWLargestImage(self.viewer.view);
-    CGRect target = shown ? [sw.stage convertRect:shown.bounds fromView:shown] : CGRectNull;
+    UIImageView *shown = sw.failed || !sw.photo.image ? nil : PMSWLargestImage(self.viewer.view);
+    CGRect target = shown ? PMSWDrawnRect(shown, sw.stage) : CGRectNull;
+    PMSWLog([NSString stringWithFormat:@"settled on post %lld%@%@", self.statusID, sw.failed ? @" (failed)" : @"",
+                                       timedOut ? @" (timed out)" : @""]);
     UIWindow *cover = sw.cover;
     sw.cover = nil;
     [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
@@ -583,12 +633,14 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
         if (nav && a.parentViewController == nav) {
             NSUInteger i = [nav.viewControllers indexOfObjectIdenticalTo:a];
             if (i != NSNotFound && i > 0) {
+                PMSWLog([@"close: pop " stringByAppendingString:NSStringFromClass(a.class)]);
                 [nav popToViewController:nav.viewControllers[i - 1] animated:NO];
                 dispatch_async(dispatch_get_main_queue(), then);
                 return;
             }
         }
         if (!a.parentViewController && a.presentingViewController) {
+            PMSWLog([@"close: dismiss " stringByAppendingString:NSStringFromClass(a.class)]);
             [a.presentingViewController dismissViewControllerAnimated:NO completion:^{
                 dispatch_async(dispatch_get_main_queue(), then);
             }];
