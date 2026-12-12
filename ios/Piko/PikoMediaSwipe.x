@@ -62,6 +62,7 @@ static void PMSWLog(NSString *line) {
 @property (nonatomic) NSInteger mediaCount;
 @property (nonatomic) NSInteger type;  // X's mediaType: 1 photo, 2 video, 3 GIF
 @property (nonatomic, copy) NSString *url;
+@property (nonatomic, copy) NSString *fallbackURL;  // a video's plain mp4, when its stream will not play
 @property (nonatomic, copy) NSString *handle;
 @property (nonatomic, copy) NSString *text;
 @property (nonatomic) BOOL fromOthers;  // a repost, or the post a quote shows
@@ -97,19 +98,20 @@ static NSString *PMSWPhotoURL(NSString *u) {
     return c.URL.absoluteString;
 }
 
-/// A video's stream: the adaptive (HLS) one, which follows the connection, else the largest mp4.
-static NSString *PMSWVideoURL(id media) {
-    NSString *mp4 = nil;
+/// A video's adaptive stream (HLS, follows the connection) and its largest mp4; either may be nil.
+static void PMSWVideoURLs(id media, NSString **stream, NSString **mp4) {
     long long mp4Rate = -1;
     for (id v in PMSWValue(PMSWValue(media, @"videoInfo"), @"variants")) {
         NSString *u = PMSWValue(v, @"url");
         NSString *type = PMSWValue(v, @"contentType");
         if (![u isKindOfClass:NSString.class] || ![type isKindOfClass:NSString.class]) continue;
-        if ([type.lowercaseString containsString:@"mpegurl"]) return u;
+        if ([type.lowercaseString containsString:@"mpegurl"]) {
+            if (!*stream) *stream = u;
+            continue;
+        }
         long long rate = [PMSWValue(v, @"bitrate") longLongValue];
-        if ([type isEqualToString:@"video/mp4"] && rate > mp4Rate) mp4Rate = rate, mp4 = u;
+        if ([type isEqualToString:@"video/mp4"] && rate > mp4Rate) mp4Rate = rate, *mp4 = u;
     }
-    return mp4;
 }
 
 /// A post's text without the media link X appends to it.
@@ -134,12 +136,15 @@ static void PMSWAddMedia(id status, BOOL fromOthers, NSMutableArray *out, NSMuta
         NSString *key = [NSString stringWithFormat:@"%lld:%lu", sid, (unsigned long)i];
         if ([seen containsObject:key]) continue;
         NSInteger type = [PMSWValue(media[i], @"mediaType") integerValue];
-        NSString *url = nil;
+        NSString *url = nil, *fallback = nil;
         if (type == 1) {
             NSString *u = PMSWValue(media[i], @"mediaURL");
             url = [u isKindOfClass:NSString.class] ? PMSWPhotoURL(u) : nil;
         } else if (type == 2 || type == 3) {
-            url = PMSWVideoURL(media[i]);
+            NSString *stream = nil, *mp4 = nil;
+            PMSWVideoURLs(media[i], &stream, &mp4);
+            url = stream ?: mp4;
+            if (mp4 && ![mp4 isEqualToString:url]) fallback = mp4;
         }
         if (!url.length) continue;
         PMSWItem *it = [PMSWItem new];
@@ -150,6 +155,7 @@ static void PMSWAddMedia(id status, BOOL fromOthers, NSMutableArray *out, NSMuta
         it.mediaCount = media.count;
         it.type = type;
         it.url = url;
+        it.fallbackURL = fallback;
         it.handle = [handle isKindOfClass:NSString.class] ? [handle stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"@"]] : nil;
         it.text = text;
         it.fromOthers = fromOthers;
@@ -288,6 +294,9 @@ static void PMSWLoadImage(NSString *url, void (^done)(UIImage *image)) {
 @property (nonatomic, strong) AVQueuePlayer *gifPlayer;
 @property (nonatomic, strong) AVPlayerLooper *looper;
 @property (nonatomic) BOOL active;
+@property (nonatomic, strong) AVPlayerItem *watchedItem;
+@property (nonatomic) BOOL triedFallback;
+@property (nonatomic, strong) UILabel *errorLabel;
 - (BOOL)isZoomed;
 - (void)activate;
 - (void)deactivate;
@@ -445,7 +454,13 @@ static void PMSWLoadImage(NSString *url, void (^done)(UIImage *image)) {
     NSURL *url = [NSURL URLWithString:self.item.url];
     if (!url) return;
     if (self.playerController) {
-        if (!self.playerController.player) self.playerController.player = [AVPlayer playerWithURL:url];
+        if (!self.playerController.player) {
+            AVPlayer *player = [AVPlayer playerWithURL:url];
+            player.muted = NO;
+            player.volume = 1;
+            self.playerController.player = player;
+            [self watch:player.currentItem];
+        }
         [self.viewer videoWillPlay];
         [self.playerController.player play];
     } else if (self.gifView) {
@@ -460,6 +475,59 @@ static void PMSWLoadImage(NSString *url, void (^done)(UIImage *image)) {
     }
 }
 
+static char PMSWStatusContext;
+
+- (void)watch:(AVPlayerItem *)item {
+    if (self.watchedItem) [self.watchedItem removeObserver:self forKeyPath:@"status" context:&PMSWStatusContext];
+    self.watchedItem = item;
+    if (item) [item addObserver:self forKeyPath:@"status" options:NSKeyValueObservingOptionInitial context:&PMSWStatusContext];
+}
+
+- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    if (context != &PMSWStatusContext) {
+        [super observeValueForKeyPath:path ofObject:object change:change context:context];
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        AVPlayerItem *item = object;
+        if (item != self.watchedItem || item.status != AVPlayerItemStatusFailed) return;
+        PMSWLog([NSString stringWithFormat:@"video failed (%@): %@", item == self.watchedItem && self.triedFallback ? @"mp4" : @"stream",
+                                           item.error.localizedDescription ?: @"?"]);
+        NSURL *mp4 = self.triedFallback || !self.item.fallbackURL ? nil : [NSURL URLWithString:self.item.fallbackURL];
+        if (mp4) {
+            // The adaptive stream would not play: the plain mp4 instead.
+            self.triedFallback = YES;
+            AVPlayerItem *next = [AVPlayerItem playerItemWithURL:mp4];
+            [self.playerController.player replaceCurrentItemWithPlayerItem:next];
+            [self watch:next];
+            if (self.active) [self.playerController.player play];
+            return;
+        }
+        [self showError:item.error];
+    });
+}
+
+/// The reason a video will not play, on its page.
+- (void)showError:(NSError *)error {
+    if (!self.errorLabel) {
+        UILabel *l = [UILabel new];
+        l.numberOfLines = 0;
+        l.textAlignment = NSTextAlignmentCenter;
+        l.textColor = [UIColor colorWithWhite:1 alpha:0.85];
+        l.font = [UIFont systemFontOfSize:14];
+        l.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.view addSubview:l];
+        [NSLayoutConstraint activateConstraints:@[
+            [l.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
+            [l.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:32],
+            [l.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-32],
+        ]];
+        self.errorLabel = l;
+    }
+    NSString *why = error.localizedFailureReason ?: error.localizedDescription ?: @"";
+    self.errorLabel.text = [NSString stringWithFormat:@"%@\n%@", PMSWText(@"piko_media_swipe_video_failed", @"This video can't be played here."), why];
+}
+
 - (void)deactivate {
     if (!self.active) return;
     self.active = NO;
@@ -468,6 +536,7 @@ static void PMSWLoadImage(NSString *url, void (^done)(UIImage *image)) {
 }
 
 - (void)dealloc {
+    if (_watchedItem) [_watchedItem removeObserver:self forKeyPath:@"status" context:&PMSWStatusContext];
     [_playerController.player pause];
     _playerController.player = nil;
     [_looper disableLooping];
@@ -503,6 +572,7 @@ static void PMSWLoadImage(NSString *url, void (^done)(UIImage *image)) {
 @property (nonatomic) NSInteger fruitlessLoads;
 @property (nonatomic) BOOL movedTimeline;
 @property (nonatomic) CGPoint timelineOffset;
+@property (nonatomic, strong) id audioToken;
 @property (nonatomic, copy) NSString *audioCategory;
 @property (nonatomic, copy) NSString *audioMode;
 @property (nonatomic) AVAudioSessionCategoryOptions audioOptions;
@@ -519,7 +589,8 @@ static void PMSWLoadImage(NSString *url, void (^done)(UIImage *image)) {
         _includeReposts = [PikoDefaults() boolForKey:PMSWRepostsKey];
         _items = [self filtered:_all];
         _timelineSize = PMSWTimelineSize(timeline);
-        self.modalPresentationStyle = UIModalPresentationOverFullScreen;
+        // Full screen (not over it): X's own videos on the profile behind stop while the viewer is open.
+        self.modalPresentationStyle = UIModalPresentationFullScreen;
         self.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
         self.modalPresentationCapturesStatusBarAppearance = YES;
     }
@@ -926,9 +997,26 @@ static void PMSWLoadImage(NSString *url, void (^done)(UIImage *image)) {
 #pragma mark Sound
 
 /// A video plays with sound (even with the ring switch off), as in X's own player; the app's sound settings
-/// come back when the viewer closes.
+/// come back when the viewer closes. X's players share the audio session through TAVSharedAudioSession (each
+/// asks it for a category and holds a token); the viewer asks the same way, so X does not set it back.
 - (void)videoWillPlay {
-    if (self.audioCategory) return;
+    if (self.audioToken || self.audioCategory) return;
+    Class tav = objc_getClass("TAVSharedAudioSession");
+    SEL shared = NSSelectorFromString(@"sharedSession"), request = NSSelectorFromString(@"requestCategory:mode:options:label:");
+    id session = [tav respondsToSelector:shared] ? ((id (*)(id, SEL))objc_msgSend)(tav, shared) : nil;
+    if ([session respondsToSelector:request]) {
+        @try {
+            self.audioToken = ((id (*)(id, SEL, NSString *, NSString *, unsigned long long, NSString *))objc_msgSend)(
+                session, request, AVAudioSessionCategoryPlayback, AVAudioSessionModeMoviePlayback, 0, @"PikoMediaViewer");
+        } @catch (__unused id e) {
+            self.audioToken = nil;
+        }
+        PMSWLog([NSString stringWithFormat:@"audio token %@", self.audioToken ? NSStringFromClass([self.audioToken class]) : @"none"]);
+        if (self.audioToken) {
+            [AVAudioSession.sharedInstance setActive:YES error:nil];
+            return;
+        }
+    }
     AVAudioSession *s = AVAudioSession.sharedInstance;
     self.audioCategory = s.category;
     self.audioMode = s.mode;
@@ -938,6 +1026,12 @@ static void PMSWLoadImage(NSString *url, void (^done)(UIImage *image)) {
 }
 
 - (void)restoreAudio {
+    if (self.audioToken) {
+        id token = self.audioToken;
+        self.audioToken = nil;
+        if ([token respondsToSelector:@selector(invalidate)]) [token invalidate];
+        return;
+    }
     if (!self.audioCategory) return;
     NSString *category = self.audioCategory, *mode = self.audioMode ?: AVAudioSessionModeDefault;
     AVAudioSessionCategoryOptions options = self.audioOptions;
