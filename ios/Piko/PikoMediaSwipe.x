@@ -175,6 +175,27 @@ static UIViewController *PMSWAnswering(UIViewController *vc, NSString *name, int
     return nil;
 }
 
+/// Where X's viewer shows its photo: its largest visible image, in the given view's coordinates.
+static CGRect PMSWLargestImage(UIView *root, UIView *into) {
+    if (!root.window || !into) return CGRectNull;
+    CGRect best = CGRectNull;
+    CGFloat bestArea = into.bounds.size.width * into.bounds.size.height * 0.15;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if (v.hidden || v.alpha < 0.01) continue;
+        if ([v isKindOfClass:UIImageView.class] && ((UIImageView *)v).image) {
+            CGRect r = [into convertRect:v.bounds fromView:v];
+            CGRect seen = CGRectIntersection(r, into.bounds);
+            CGFloat area = CGRectIsNull(seen) ? 0 : seen.size.width * seen.size.height;
+            if (area > bestArea) { bestArea = area; best = r; }
+        }
+        [stack addObjectsFromArray:v.subviews];
+    }
+    return best;
+}
+
 @implementation PMSWSession
 
 /// The photo or video of the post the viewer shows (-1: not known).
@@ -263,7 +284,15 @@ static UIViewController *PMSWAnswering(UIViewController *vc, NSString *name, int
     // A cover above everything: the viewer's picture slides out and the next post's photo slides in at once,
     // while X closes its viewer and opens the next one under it; the cover goes once that one is up.
     UIWindow *window = viewer.view.window;
-    UIView *picture = [window snapshotViewAfterScreenUpdates:NO];
+    // A still picture of the screen (a snapshot view would follow X's closing animation under it).
+    UIView *picture = nil;
+    if (window && !CGRectIsEmpty(window.bounds)) {
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithBounds:window.bounds];
+        UIImage *shot = [renderer imageWithActions:^(UIGraphicsImageRendererContext *c) {
+            [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
+        }];
+        if (shot) picture = [[UIImageView alloc] initWithImage:shot];
+    }
     UIColor *back = viewer.view.backgroundColor ?: UIColor.blackColor;
     if (CGColorGetAlpha(back.CGColor) < 1) back = UIColor.blackColor;
     UIWindow *cover = nil;
@@ -285,6 +314,7 @@ static UIViewController *PMSWAnswering(UIViewController *vc, NSString *name, int
 
     __weak typeof(self) weakSelf = self;
     __block BOOL slid = !cover, ready = NO, done = NO;
+    __block UIImageView *incoming = nil;
     void (^finish)(void) = ^{
         typeof(self) s = weakSelf;
         if (done || !slid || !ready) return;
@@ -292,7 +322,10 @@ static UIViewController *PMSWAnswering(UIViewController *vc, NSString *name, int
         s.moving = NO;
         s.onViewer = nil;
         if (!cover) return;
-        [UIView animateWithDuration:0.15 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+        // Settle the photo where X's viewer shows it, then let the viewer through.
+        CGRect target = incoming ? PMSWLargestImage(s.viewer.view, stage) : CGRectNull;
+        [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+            if (!CGRectIsNull(target)) incoming.frame = [incoming.superview convertRect:target fromView:stage];
             stage.alpha = 0;
         } completion:^(BOOL finished) {
             cover.hidden = YES;  // the block holds the window until here
@@ -319,6 +352,7 @@ static UIViewController *PMSWAnswering(UIViewController *vc, NSString *name, int
                 iv.image = image;
                 iv.contentMode = UIViewContentModeScaleAspectFit;
                 [page addSubview:iv];
+                incoming = iv;
             }
             page.transform = CGAffineTransformMakeTranslation(step > 0 ? w : -w, 0);
             [stage insertSubview:page belowSubview:picture];
