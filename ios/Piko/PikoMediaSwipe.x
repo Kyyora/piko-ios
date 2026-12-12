@@ -3,9 +3,12 @@
 // after post, as X's gallery used to. Everything else is X's viewer as it is (reply, like, repost, bookmark,
 // sound, its own swipes between a post's photos).
 //
-// The next post is opened as a tap on it does: the viewer closes, the profile's timeline shows that post and
-// its media is tapped (X's own path), while a picture of the viewer slides away as a page turn. Near the end of
-// what the timeline has loaded, it asks for the next page (by scrolling it to its bottom, as a person would).
+// The swipe is a page turn under the finger: a still of the viewer follows it and the next post's photo comes in
+// beside it (fetched ahead while the viewer is up). Once let go past the turn, the next post is opened as a tap
+// on it does, under that cover: the viewer closes, the profile's timeline shows that post and its media is
+// tapped (X's own path); the cover goes once X's viewer is up. Swipes steeper than 45° stay X's (closing the
+// viewer). Near the end of what the timeline has loaded, it asks for the next page (by scrolling it to its
+// bottom, as a person would).
 // "Include reposts" (media_swipe_include_reposts) adds the account's reposts and the posts it quotes.
 //
 // Nothing is kept but the post on screen: the order is read from the timeline at each swipe.
@@ -57,6 +60,7 @@ static void PMSWLog(NSString *line) {
 @property (nonatomic) NSInteger mediaCount;
 @property (nonatomic) BOOL fromOthers;  // a repost, or the post a quote shows
 @property (nonatomic, strong) NSIndexPath *path;
+@property (nonatomic, strong) id status;
 @end
 
 @implementation PMSWPost
@@ -75,10 +79,30 @@ static id PMSWShown(id status) {
     return PMSWValue(status, @"representedStatus") ?: status;
 }
 
-static NSInteger PMSWMediaCount(id status) {
+static NSArray *PMSWMedia(id status) {
     NSArray *media = PMSWValue(PMSWValue(status, @"entities"), @"media");
     if (![media isKindOfClass:NSArray.class] || !media.count) media = PMSWValue(status, @"representedMediaEntities");
-    return [media isKindOfClass:NSArray.class] ? (NSInteger)media.count : 0;
+    return [media isKindOfClass:NSArray.class] ? media : nil;
+}
+
+static NSInteger PMSWMediaCount(id status) {
+    return (NSInteger)PMSWMedia(status).count;
+}
+
+/// The address of a post's photo (for a video, its still).
+static NSURL *PMSWMediaURL(id status, NSInteger index) {
+    NSArray *media = PMSWMedia(status);
+    if (index < 0 || index >= (NSInteger)media.count) return nil;
+    for (NSString *key in @[ @"mediaURL", @"mediaURLHTTPS", @"mediaUrl" ]) {
+        id u = PMSWValue(media[index], key);
+        NSString *str = [u isKindOfClass:NSURL.class] ? [(NSURL *)u absoluteString] : ([u isKindOfClass:NSString.class] ? u : nil);
+        if (!str.length) continue;
+        if ([str hasPrefix:@"http://"]) str = [@"https://" stringByAppendingString:[str substringFromIndex:7]];
+        if ([str containsString:@"pbs.twimg.com"] && ![str containsString:@"?"]) str = [str stringByAppendingString:@"?name=medium"];
+        NSURL *url = [NSURL URLWithString:str];
+        if (url) return url;
+    }
+    return nil;
 }
 
 static void PMSWAdd(id status, BOOL fromOthers, NSIndexPath *path, NSMutableArray *out, NSMutableSet *seen) {
@@ -91,6 +115,7 @@ static void PMSWAdd(id status, BOOL fromOthers, NSIndexPath *path, NSMutableArra
     p.mediaCount = count;
     p.fromOthers = fromOthers;
     p.path = path;
+    p.status = status;
     [out addObject:p];
 }
 
@@ -119,6 +144,8 @@ static NSArray<PMSWPost *> *PMSWPosts(UIViewController *timeline, long long owne
 
 #pragma mark - Session
 
+@class PMSWSwipe;
+
 /// The viewer opened from a profile post, and where it stands in the profile.
 @interface PMSWSession : NSObject <UIGestureRecognizerDelegate>
 @property (nonatomic, weak) UIViewController *timeline;
@@ -130,6 +157,8 @@ static NSArray<PMSWPost *> *PMSWPosts(UIViewController *timeline, long long owne
 @property (nonatomic) BOOL moving;
 @property (nonatomic) CFAbsoluteTime lastLoadAt;
 @property (nonatomic, copy) void (^onViewer)(void);  // X's viewer for the next post is up
+@property (nonatomic, strong) PMSWSwipe *swipe;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *images;  // the neighbours' photos
 @end
 
 static PMSWSession *gPMSWSession;
@@ -175,25 +204,82 @@ static UIViewController *PMSWAnswering(UIViewController *vc, NSString *name, int
     return nil;
 }
 
-/// Where X's viewer shows its photo: its largest visible image, in the given view's coordinates.
-static CGRect PMSWLargestImage(UIView *root, UIView *into) {
-    if (!root.window || !into) return CGRectNull;
-    CGRect best = CGRectNull;
-    CGFloat bestArea = into.bounds.size.width * into.bounds.size.height * 0.15;
+/// X's viewer's photo: its largest visible image.
+static UIImageView *PMSWLargestImage(UIView *root) {
+    if (!root.window) return nil;
+    UIImageView *best = nil;
+    CGFloat bestArea = root.window.bounds.size.width * root.window.bounds.size.height * 0.15;
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
     while (stack.count) {
         UIView *v = stack.lastObject;
         [stack removeLastObject];
         if (v.hidden || v.alpha < 0.01) continue;
         if ([v isKindOfClass:UIImageView.class] && ((UIImageView *)v).image) {
-            CGRect r = [into convertRect:v.bounds fromView:v];
-            CGRect seen = CGRectIntersection(r, into.bounds);
+            CGRect seen = CGRectIntersection([v convertRect:v.bounds toView:nil], v.window.bounds);
             CGFloat area = CGRectIsNull(seen) ? 0 : seen.size.width * seen.size.height;
-            if (area > bestArea) { bestArea = area; best = r; }
+            if (area > bestArea) {
+                bestArea = area;
+                best = (UIImageView *)v;
+            }
         }
         [stack addObjectsFromArray:v.subviews];
     }
     return best;
+}
+
+/// Where X's viewer fits a photo (the zoom area around its photo), in `into`'s coordinates.
+static CGRect PMSWPhotoArea(UIView *root, UIView *into) {
+    UIView *photo = PMSWLargestImage(root);
+    UIView *area = photo;
+    for (UIView *v = photo.superview; v && v != root; v = v.superview)
+        if ([v isKindOfClass:UIScrollView.class]) {
+            area = v;
+            break;
+        }
+    if (area) return [into convertRect:area.bounds fromView:area];
+    return UIEdgeInsetsInsetRect(into.bounds, into.window.safeAreaInsets);
+}
+
+/// Whether a photo in the viewer is zoomed in (then a swipe pans it).
+static BOOL PMSWZoomed(UIView *root) {
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count) {
+        UIView *v = stack.lastObject;
+        [stack removeLastObject];
+        if (v.hidden) continue;
+        if ([v isKindOfClass:UIScrollView.class]) {
+            UIScrollView *sv = (UIScrollView *)v;
+            if (sv.maximumZoomScale > sv.minimumZoomScale && sv.zoomScale > sv.minimumZoomScale + 0.01) return YES;
+        }
+        [stack addObjectsFromArray:v.subviews];
+    }
+    return NO;
+}
+
+/// iOS's rubber band: how far a view goes when dragged d past its end.
+static CGFloat PMSWRubber(CGFloat d, CGFloat w) {
+    CGFloat a = fabs(d);
+    return copysign((1 - 1 / (a * 0.55 / MAX(w, 1) + 1)) * w, d);
+}
+
+/// One swipe: the cover over the screen, the viewer's still and the next post's page in it.
+@interface PMSWSwipe : NSObject
+@property (nonatomic) NSInteger step;  // 1: next post, -1: previous
+@property (nonatomic, strong) PMSWPost *next;  // nil: nothing that way (yet)
+@property (nonatomic) NSInteger index;
+@property (nonatomic, copy) NSString *key;
+@property (nonatomic, strong) UIWindow *cover;
+@property (nonatomic, strong) UIView *stage, *picture, *page;
+@property (nonatomic, strong) UIImageView *photo;
+@property (nonatomic) CGFloat offset;
+@property (nonatomic) BOOL letGo, slid, ready, done, failed;
+@end
+
+@implementation PMSWSwipe
+@end
+
+static NSString *PMSWKey(long long statusID, NSInteger index) {
+    return [NSString stringWithFormat:@"%lld/%ld", statusID, (long)index];
 }
 
 @implementation PMSWSession
@@ -216,9 +302,11 @@ static CGRect PMSWLargestImage(UIView *root, UIView *into) {
     void (^ready)(void) = self.onViewer;
     self.onViewer = nil;
     if (ready) ready();
+    [self prefetch];
     if (self.pan.view == viewer.view) return;
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panned:)];
     pan.delegate = self;
+    pan.maximumNumberOfTouches = 1;
     pan.cancelsTouchesInView = NO;
     pan.delaysTouchesBegan = NO;
     [viewer.view addGestureRecognizer:pan];
@@ -226,25 +314,49 @@ static CGRect PMSWLargestImage(UIView *root, UIView *into) {
     PMSWLog([NSString stringWithFormat:@"attached to %@ (post %lld, %ld media)", NSStringFromClass(viewer.class), self.statusID, (long)self.mediaCount]);
 }
 
-/// Left or right only at the post's ends, so X's own swipes between its photos stay as they are.
-- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
-    if (g != self.pan || self.moving || !self.timeline || ![self onOpenedPost]) return NO;
-    CGPoint v = [self.pan velocityInView:g.view];
-    if (fabs(v.x) < fabs(v.y) * 1.5) return NO;
-    NSInteger at = [self mediaIndex];
-    if (v.x < 0) return at >= 0 ? at >= self.mediaCount - 1 : self.mediaCount <= 1;
-    return at >= 0 ? at <= 0 : self.mediaCount <= 1;
+#pragma mark Posts around
+
+/// The post `step` posts away from the one on screen (nil: none loaded), asking for more near the end.
+- (PMSWPost *)postAt:(NSInteger)step {
+    UIViewController *timeline = self.timeline;
+    if (!timeline) return nil;
+    BOOL reposts = [PikoDefaults() boolForKey:PMSWRepostsKey];
+    NSMutableArray<PMSWPost *> *posts = [NSMutableArray array];
+    for (PMSWPost *p in PMSWPosts(timeline, self.owner))
+        if (reposts || !p.fromOthers || p.statusID == self.statusID) [posts addObject:p];
+    NSInteger at = -1;
+    for (NSUInteger i = 0; i < posts.count; i++)
+        if (posts[i].statusID == self.statusID) at = (NSInteger)i;
+    if (at < 0) return nil;
+    NSInteger target = at + step;
+    if (step > 0 && target + 3 >= (NSInteger)posts.count) [self loadMore];
+    return target >= 0 && target < (NSInteger)posts.count ? posts[target] : nil;
 }
 
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
-    return YES;
-}
-
-- (void)panned:(UIPanGestureRecognizer *)g {
-    if (g.state != UIGestureRecognizerStateEnded) return;
-    CGFloat dx = [g translationInView:g.view].x, vx = [g velocityInView:g.view].x;
-    if (fabs(dx) < 70 && fabs(vx) < 650) return;
-    [self move:dx < 0 ? 1 : -1];
+/// Fetches the photos either side ahead, so a swipe shows them at once.
+- (void)prefetch {
+    if (!self.images) self.images = [NSMutableDictionary dictionary];
+    for (NSNumber *n in @[ @1, @-1 ]) {
+        PMSWPost *p = [self postAt:n.integerValue];
+        NSInteger index = n.integerValue > 0 ? 0 : p.mediaCount - 1;
+        NSString *key = p ? PMSWKey(p.statusID, index) : nil;
+        NSURL *url = key && !self.images[key] ? PMSWMediaURL(p.status, index) : nil;
+        if (!url) continue;
+        __weak typeof(self) weakSelf = self;
+        NSURLRequest *request = [NSURLRequest requestWithURL:url cachePolicy:NSURLRequestReturnCacheDataElseLoad timeoutInterval:15];
+        [[NSURLSession.sharedSession dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            UIImage *image = data.length ? [UIImage imageWithData:data] : nil;
+            image = [image imageByPreparingForDisplay] ?: image;
+            if (!image) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                typeof(self) s = weakSelf;
+                if (!s) return;
+                if (s.images.count >= 8) [s.images removeAllObjects];
+                s.images[key] = image;
+                if ([s.swipe.key isEqualToString:key] && !s.swipe.photo.image) s.swipe.photo.image = image;
+            });
+        }] resume];
+    }
 }
 
 /// Asks the profile's timeline for its next page, as reaching its end does.
@@ -259,121 +371,208 @@ static CGRect PMSWLargestImage(UIView *root, UIView *into) {
     PMSWLog(@"load more");
 }
 
-- (void)move:(NSInteger)step {
-    UIViewController *timeline = self.timeline, *viewer = self.viewer;
-    if (!timeline || !viewer || self.moving) return;
-    BOOL reposts = [PikoDefaults() boolForKey:PMSWRepostsKey];
-    NSMutableArray<PMSWPost *> *posts = [NSMutableArray array];
-    for (PMSWPost *p in PMSWPosts(timeline, self.owner))
-        if (reposts || !p.fromOthers || p.statusID == self.statusID) [posts addObject:p];
-    NSUInteger at = NSNotFound;
-    for (NSUInteger i = 0; i < posts.count; i++)
-        if (posts[i].statusID == self.statusID) at = i;
-    if (at == NSNotFound) return;
-    NSInteger target = (NSInteger)at + step;
-    if (step > 0 && target + 3 >= (NSInteger)posts.count) [self loadMore];
-    if (target < 0) return;
-    if (target >= (NSInteger)posts.count) {
-        PikoToast(PMSWText(@"piko_media_swipe_loading", @"Loading more posts…"));
+#pragma mark The swipe
+
+/// Sideways only (flatter than 45°), at the post's ends (X's own swipes between its photos stay), unzoomed.
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    if (g != self.pan) return YES;
+    if (self.moving || self.swipe || !self.timeline || !self.viewer || ![self onOpenedPost]) return NO;
+    CGPoint t = [self.pan translationInView:g.view], v = [self.pan velocityInView:g.view];
+    CGFloat x = t.x + v.x * 0.03, y = t.y + v.y * 0.03;
+    if (fabs(x) <= fabs(y) || x == 0) return NO;
+    if (PMSWZoomed(g.view)) return NO;
+    NSInteger at = [self mediaIndex];
+    if (x < 0) return at >= 0 ? at >= self.mediaCount - 1 : self.mediaCount <= 1;
+    return at >= 0 ? at <= 0 : self.mediaCount <= 1;
+}
+
+/// X's own drags (closing the viewer, its photo pager) wait until this one has passed on a swipe.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other {
+    return g == self.pan && [other isKindOfClass:UIPanGestureRecognizer.class] && other.view.window == g.view.window;
+}
+
+- (void)panned:(UIPanGestureRecognizer *)g {
+    CGFloat dx = [g translationInView:g.view].x, vx = [g velocityInView:g.view].x;
+    switch (g.state) {
+        case UIGestureRecognizerStateBegan:
+            [self beginSwipe:(dx < 0 || (dx == 0 && vx < 0)) ? 1 : -1];
+            [self drag:dx];
+            break;
+        case UIGestureRecognizerStateChanged:
+            [self drag:dx];
+            break;
+        case UIGestureRecognizerStateEnded:
+            [self letGo:dx velocity:vx cancelled:NO];
+            break;
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            [self letGo:dx velocity:vx cancelled:YES];
+            break;
+        default:
+            break;
+    }
+}
+
+/// A cover over everything: a still of the viewer, and beside it the next post's photo on the viewer's colour.
+- (void)beginSwipe:(NSInteger)step {
+    UIViewController *viewer = self.viewer;
+    UIWindow *window = viewer.view.window;
+    UIView *shot = [window snapshotViewAfterScreenUpdates:NO];
+    if (!shot || !window.windowScene) return;
+
+    PMSWSwipe *sw = [PMSWSwipe new];
+    sw.step = step;
+    sw.next = [self postAt:step];
+    sw.index = sw.next ? (step > 0 ? 0 : sw.next.mediaCount - 1) : 0;
+    sw.key = sw.next ? PMSWKey(sw.next.statusID, sw.index) : nil;
+
+    UIWindow *cover = [[UIWindow alloc] initWithWindowScene:window.windowScene];
+    cover.frame = window.frame;
+    cover.windowLevel = UIWindowLevelStatusBar + 1;
+    cover.userInteractionEnabled = NO;
+    cover.backgroundColor = UIColor.clearColor;
+    UIViewController *holder = [UIViewController new];
+    holder.view.backgroundColor = UIColor.clearColor;
+    cover.rootViewController = holder;
+    UIView *stage = holder.view;
+    stage.frame = cover.bounds;
+    shot.frame = stage.bounds;
+    [stage addSubview:shot];
+    sw.cover = cover;
+    sw.stage = stage;
+    sw.picture = shot;
+
+    if (sw.next) {
+        UIColor *back = viewer.view.backgroundColor;
+        if (!back || CGColorGetAlpha(back.CGColor) < 1) back = UIColor.blackColor;
+        CGFloat w = stage.bounds.size.width;
+        UIView *page = [[UIView alloc] initWithFrame:stage.bounds];
+        page.backgroundColor = back;
+        UIImageView *photo = [[UIImageView alloc] initWithFrame:PMSWPhotoArea(viewer.view, stage)];
+        photo.contentMode = UIViewContentModeScaleAspectFit;
+        photo.clipsToBounds = YES;
+        photo.image = self.images[sw.key];
+        [page addSubview:photo];
+        page.transform = CGAffineTransformMakeTranslation(step > 0 ? w : -w, 0);
+        [stage addSubview:page];
+        sw.page = page;
+        sw.photo = photo;
+    }
+    cover.hidden = NO;
+    self.swipe = sw;
+}
+
+- (void)drag:(CGFloat)dx {
+    PMSWSwipe *sw = self.swipe;
+    if (!sw || sw.letGo) return;
+    CGFloat w = sw.stage.bounds.size.width;
+    BOOL ahead = sw.step > 0 ? dx < 0 : dx > 0;
+    CGFloat x = sw.page && ahead ? dx : PMSWRubber(dx, w);
+    sw.offset = x;
+    sw.picture.transform = CGAffineTransformMakeTranslation(x, 0);
+    sw.page.transform = CGAffineTransformMakeTranslation(x + (sw.step > 0 ? w : -w), 0);
+}
+
+/// Past a third of the screen, or a flick that way: the page turns; otherwise it springs back.
+- (void)letGo:(CGFloat)dx velocity:(CGFloat)vx cancelled:(BOOL)cancelled {
+    PMSWSwipe *sw = self.swipe;
+    if (!sw || sw.letGo) return;
+    sw.letGo = YES;
+    CGFloat w = sw.stage.bounds.size.width, way = sw.step > 0 ? -1 : 1;
+    CGFloat along = dx * way, speed = vx * way;
+    BOOL turn = !cancelled && sw.page && ((along > w * 0.3 && speed > -250) || (along > 24 && speed > 400));
+    if (turn) {
+        [self turn:sw speed:speed];
         return;
     }
-    PMSWPost *next = posts[target];
-    NSInteger index = step > 0 ? 0 : next.mediaCount - 1;
-    self.moving = YES;
-
-    // A cover above everything: the viewer's picture slides out and the next post's photo slides in at once,
-    // while X closes its viewer and opens the next one under it; the cover goes once that one is up.
-    UIWindow *window = viewer.view.window;
-    // A still picture of the screen (a snapshot view would follow X's closing animation under it).
-    UIView *picture = nil;
-    if (window && !CGRectIsEmpty(window.bounds)) {
-        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithBounds:window.bounds];
-        UIImage *shot = [renderer imageWithActions:^(UIGraphicsImageRendererContext *c) {
-            [window drawViewHierarchyInRect:window.bounds afterScreenUpdates:NO];
-        }];
-        if (shot) picture = [[UIImageView alloc] initWithImage:shot];
-    }
-    UIColor *back = viewer.view.backgroundColor ?: UIColor.blackColor;
-    if (CGColorGetAlpha(back.CGColor) < 1) back = UIColor.blackColor;
-    UIWindow *cover = nil;
-    UIView *stage = nil;
-    if (picture && window.windowScene) {
-        cover = [[UIWindow alloc] initWithWindowScene:window.windowScene];
-        cover.frame = window.frame;
-        cover.windowLevel = UIWindowLevelStatusBar + 1;
-        cover.userInteractionEnabled = NO;
-        cover.backgroundColor = UIColor.clearColor;
-        UIViewController *holder = [UIViewController new];
-        holder.view.backgroundColor = UIColor.clearColor;
-        cover.rootViewController = holder;
-        stage = holder.view;
-        picture.frame = stage.bounds;
-        [stage addSubview:picture];
-        cover.hidden = NO;
-    }
-
+    BOOL wantedMore = !cancelled && !sw.next && sw.step > 0 && (along > 40 || speed > 400);
+    UISpringTimingParameters *spring = [[UISpringTimingParameters alloc] initWithDampingRatio:1.0];
+    UIViewPropertyAnimator *back = [[UIViewPropertyAnimator alloc] initWithDuration:0.32 timingParameters:spring];
+    [back addAnimations:^{
+        sw.picture.transform = CGAffineTransformIdentity;
+        sw.page.transform = CGAffineTransformMakeTranslation(sw.step > 0 ? w : -w, 0);
+    }];
     __weak typeof(self) weakSelf = self;
-    __block BOOL slid = !cover, ready = NO, done = NO;
-    __block UIImageView *incoming = nil;
-    void (^finish)(void) = ^{
-        typeof(self) s = weakSelf;
-        if (done || !slid || !ready) return;
-        done = YES;
-        s.moving = NO;
-        s.onViewer = nil;
-        if (!cover) return;
-        // Settle the photo where X's viewer shows it, then let the viewer through.
-        CGRect target = incoming ? PMSWLargestImage(s.viewer.view, stage) : CGRectNull;
-        [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
-            if (!CGRectIsNull(target)) incoming.frame = [incoming.superview convertRect:target fromView:stage];
-            stage.alpha = 0;
-        } completion:^(BOOL finished) {
-            cover.hidden = YES;  // the block holds the window until here
-        }];
-    };
+    [back addCompletion:^(UIViewAnimatingPosition position) {
+        sw.cover.hidden = YES;
+        sw.cover = nil;
+        if (weakSelf.swipe == sw) weakSelf.swipe = nil;
+    }];
+    [back startAnimation];
+    if (wantedMore) {
+        [self loadMore];
+        PikoToast(PMSWText(@"piko_media_swipe_loading", @"Loading more posts…"));
+    }
+}
 
-    [self close:viewer then:^{
+/// The page turns (carrying the finger's speed); under the cover, X's viewer opens the next post.
+- (void)turn:(PMSWSwipe *)sw speed:(CGFloat)speed {
+    self.moving = YES;
+    CGFloat w = sw.stage.bounds.size.width, way = sw.step > 0 ? -1 : 1;
+    CGFloat left = MAX(1, w - fabs(sw.offset));
+    UISpringTimingParameters *spring = [[UISpringTimingParameters alloc] initWithDampingRatio:1.0
+                                                                              initialVelocity:CGVectorMake(MIN(MAX(speed, 0) / left, 12), 0)];
+    UIViewPropertyAnimator *slide = [[UIViewPropertyAnimator alloc] initWithDuration:0.36 timingParameters:spring];
+    [slide addAnimations:^{
+        sw.picture.transform = CGAffineTransformMakeTranslation(way * w, 0);
+        sw.page.transform = CGAffineTransformIdentity;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [slide addCompletion:^(UIViewAnimatingPosition position) {
+        sw.slid = YES;
+        [weakSelf settle:sw];
+    }];
+    [slide startAnimation];
+    [CATransaction flush];  // the slide runs on its own from here, whatever X does below
+
+    dispatch_async(dispatch_get_main_queue(), ^{
         typeof(self) s = weakSelf;
-        T1StatusPhotoVideoForwardView *media = s ? [s find:next] : nil;
-        if (!media) {
-            PMSWLog(@"next post not found");
-            slid = ready = YES;
-            finish();
-            return;
-        }
-        if (cover) {
-            // The next post's photo as X's viewer will show it: fitted to the screen, on the viewer's colour.
-            CGFloat w = stage.bounds.size.width;
-            UIView *page = [[UIView alloc] initWithFrame:stage.bounds];
-            page.backgroundColor = back;
-            id image = [media respondsToSelector:@selector(imageAtIndex:)] ? [media imageAtIndex:index] : nil;
-            if ([image isKindOfClass:UIImage.class]) {
-                UIImageView *iv = [[UIImageView alloc] initWithFrame:UIEdgeInsetsInsetRect(page.bounds, window.safeAreaInsets)];
-                iv.image = image;
-                iv.contentMode = UIViewContentModeScaleAspectFit;
-                [page addSubview:iv];
-                incoming = iv;
+        if (!s) return;
+        void (^open)(void) = ^{
+            typeof(self) s2 = weakSelf;
+            T1StatusPhotoVideoForwardView *media = s2 ? [s2 find:sw.next] : nil;
+            if (!media) {
+                PMSWLog(@"next post not found");
+                sw.failed = sw.ready = YES;
+                [s2 settle:sw];
+                return;
             }
-            page.transform = CGAffineTransformMakeTranslation(step > 0 ? w : -w, 0);
-            [stage insertSubview:page belowSubview:picture];
-            [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
-                picture.transform = CGAffineTransformMakeTranslation(step > 0 ? -w : w, 0);
-                page.transform = CGAffineTransformIdentity;
-            } completion:^(BOOL f) {
-                slid = YES;
-                finish();
-            }];
-        }
-        s.onViewer = ^{
-            ready = YES;
-            finish();
+            if (!sw.photo.image) {
+                id image = [media respondsToSelector:@selector(imageAtIndex:)] ? [media imageAtIndex:sw.index] : nil;
+                if ([image isKindOfClass:UIImage.class]) sw.photo.image = image;
+            }
+            s2.onViewer = ^{
+                sw.ready = YES;
+                [weakSelf settle:sw];
+            };
+            [s2 tap:media post:sw.next index:sw.index];
         };
-        [s tap:media post:next index:index];
-        // Should X not open it, the cover still goes.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            slid = ready = YES;
-            finish();
-        });
+        if (s.viewer) [s close:s.viewer then:open];
+        else open();
+    });
+    // Should X not open it, the cover still goes.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        sw.slid = sw.ready = YES;
+        [weakSelf settle:sw];
+    });
+}
+
+/// Once the page has turned and X's viewer is up: the photo settles where X shows it and the cover fades.
+- (void)settle:(PMSWSwipe *)sw {
+    if (sw.done || !sw.slid || !sw.ready) return;
+    sw.done = YES;
+    if (self.swipe == sw) self.swipe = nil;
+    self.moving = NO;
+    self.onViewer = nil;
+    UIView *shown = sw.failed || !sw.photo.image ? nil : PMSWLargestImage(self.viewer.view);
+    CGRect target = shown ? [sw.stage convertRect:shown.bounds fromView:shown] : CGRectNull;
+    UIWindow *cover = sw.cover;
+    sw.cover = nil;
+    [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
+        if (!CGRectIsNull(target)) sw.photo.frame = [sw.photo.superview convertRect:target fromView:sw.stage];
+        sw.stage.alpha = 0;
+    } completion:^(BOOL finished) {
+        cover.hidden = YES;  // the block holds the window until here
     }];
 }
 
