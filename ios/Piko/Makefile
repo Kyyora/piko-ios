@@ -16,7 +16,7 @@ Piko_CFLAGS = -fobjc-arc -I$(CORE_DIR)/include -Igenerated -Wno-deprecated-decla
 Piko_LDFLAGS = $(CORE_LIB) -lsqlite3 -Wl,-ignore_auto_link
 PIKO_VERSION ?= $(shell sed -n 's/^Version: //p' control)
 Piko_CFLAGS += -DPIKO_VERSION=\"$(PIKO_VERSION)\"
-Piko_FRAMEWORKS = UIKit Foundation Security CoreGraphics WebKit QuartzCore UniformTypeIdentifiers AVFoundation AVKit ImageIO Photos CoreMedia CoreVideo
+Piko_FRAMEWORKS = UIKit Foundation Security CoreGraphics WebKit QuartzCore UniformTypeIdentifiers AVFoundation Photos CoreMedia CoreVideo
 ifeq ($(PIKO_DEV),1)
 Piko_FILES += PikoDevLogin.m PikoViewProbe.m
 Piko_FRAMEWORKS += ImageIO
