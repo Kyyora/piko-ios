@@ -13,8 +13,9 @@
 // to the next post with media in that same timeline, or to the poster's media: under the cover, the poster's
 // profile opens, and the post after the one on screen there (or its first post with media) is opened; from there
 // on it is the profile swipe. Promoted posts are skipped.
-// Settings (iOS only, "Media viewer swipes"): media_swipe (all of it), media_swipe_elsewhere ("off", "timeline",
-// "poster"), and media_swipe_include_reposts, which adds reposts and the posts they quote.
+// Settings (iOS only, "Media swiping"): media_swipe (all of it), media_swipe_elsewhere ("off", "timeline",
+// "poster"), and media_swipe_include_reposts, which adds reposts and the posts they quote; that one is also in the
+// viewer's "…" menu.
 //
 // Nothing is kept but the post on screen: the order is read from the timeline at each swipe.
 #import <UIKit/UIKit.h>
@@ -194,6 +195,8 @@ static NSArray<PMSWPost *> *PMSWPosts(UIViewController *timeline, long long owne
 // Opened outside a profile: a swipe goes to the poster's profile (`timeline` is where the viewer was opened).
 @property (nonatomic) BOOL fromElsewhere;
 @property (nonatomic, strong) id author, account;
+@property (nonatomic) CGPoint touchAt;  // the last touch on the viewer (screen), for its "…" menu
+@property (nonatomic) CFAbsoluteTime touchTime;
 @end
 
 static PMSWSession *gPMSWSession;
@@ -584,7 +587,9 @@ static BOOL PMSWOnSlider(UIView *root, UITouch *touch) {
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
     if (g != self.pan) return YES;
     UIWindow *window = g.view.window;
-    CGFloat y = [touch locationInView:nil].y;
+    self.touchAt = [touch locationInView:nil];
+    self.touchTime = CFAbsoluteTimeGetCurrent();
+    CGFloat y = self.touchAt.y;
     if (window && y > window.bounds.size.height - PMSWBottomBar(g.view, window) - 34) {
         PMSWLog([NSString stringWithFormat:@"touch at y %.0f, on X's bottom bar: no swipe", y]);
         return NO;
@@ -725,7 +730,7 @@ static BOOL PMSWOnSlider(UIView *root, UITouch *touch) {
     CGFloat left = MAX(1, w - fabs(sw.offset));
     UISpringTimingParameters *spring = [[UISpringTimingParameters alloc] initWithDampingRatio:1.0
                                                                               initialVelocity:CGVectorMake(MIN(MAX(speed, 0) / left, 12), 0)];
-    UIViewPropertyAnimator *slide = [[UIViewPropertyAnimator alloc] initWithDuration:0.36 timingParameters:spring];
+    UIViewPropertyAnimator *slide = [[UIViewPropertyAnimator alloc] initWithDuration:0.3 timingParameters:spring];
     [slide addAnimations:^{
         sw.picture.transform = CGAffineTransformMakeTranslation(way * w, 0);
         sw.page.transform = CGAffineTransformIdentity;
@@ -794,7 +799,7 @@ static BOOL PMSWOnSlider(UIView *root, UITouch *touch) {
         CGRect target = [sw.stage convertRect:r fromView:nil];  // the page lines up with the stage once slid
         if (fabs(CGRectGetMinY(target) - CGRectGetMinY(sw.photo.frame)) > 0.5 || fabs(target.size.width - sw.photo.frame.size.width) > 0.5) {
             PMSWLog([NSString stringWithFormat:@"follow: %@ -> %@%@", NSStringFromCGRect(sw.photo.frame), NSStringFromCGRect(target), sw.slid ? @" (after slide)" : @""]);
-            [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
+            [UIView animateWithDuration:0.15 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
                              animations:^{ sw.photo.frame = target; } completion:nil];
         }
     }
@@ -858,7 +863,8 @@ static BOOL PMSWOnSlider(UIView *root, UITouch *touch) {
                                        timedOut ? @" (timed out)" : @"", NSStringFromCGRect(placed), NSStringFromCGRect(target)]);
     UIWindow *cover = sw.cover;
     sw.cover = nil;
-    [UIView animateWithDuration:0.2 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
+    cover.userInteractionEnabled = NO;  // the next swipe can start while it fades
+    [UIView animateWithDuration:0.15 delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
         if (!CGRectIsNull(target)) sw.photo.frame = [sw.photo.superview convertRect:target fromView:sw.stage];
         sw.stage.alpha = 0;
     } completion:^(BOOL finished) {
@@ -1032,7 +1038,7 @@ static void PMSWWatchForViewer(PMSWSession *session, UIWindow *window, UIViewCon
         [session attachTo:top];
         return;
     }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         PMSWWatchForViewer(session, window, before, tries - 1);
     });
 }
@@ -1108,7 +1114,45 @@ static PMSWSession *PMSWSessionFor(T1StatusPhotoVideoForwardView *view, NSIntege
     UIWindow *window = ((UIView *)self).window;
     UIViewController *before = session && window ? PMSWTop(window) : nil;
     %orig;
-    if (session && window) PMSWWatchForViewer(session, window, before, 20);
+    if (session && window) PMSWWatchForViewer(session, window, before, 60);
+}
+%end
+
+#pragma mark The viewer's "…" menu
+
+/// X's menu from the viewer's "…" (top right) just tapped, with a swipe on: its entries with "Include reposts and
+/// quotes" added (the setting of the same name), or nil to keep X's.
+static NSArray *PMSWMenuChildren(NSArray *children, UIMenuOptions options) {
+    PMSWSession *s = gPMSWSession;
+    UIWindow *window = s.viewer.view.window;
+    if (!window || (options & UIMenuOptionsDisplayInline) || ![children isKindOfClass:NSArray.class] || !children.count) return nil;
+    CGSize size = window.bounds.size;
+    BOOL topRight = s.touchAt.y < window.safeAreaInsets.top + 70 && s.touchAt.x > size.width * 0.6;
+    if (!topRight || CFAbsoluteTimeGetCurrent() - s.touchTime > 1.5) return nil;
+    for (UIMenuElement *e in children)
+        if ([e isKindOfClass:UIAction.class] && [((UIAction *)e).identifier isEqualToString:@"piko.media_swipe_reposts"]) return nil;
+    s.touchTime = 0;  // once per tap: not in the submenus X builds next
+    BOOL on = [PikoDefaults() boolForKey:PMSWRepostsKey];
+    UIAction *reposts = [UIAction actionWithTitle:@"Include reposts and quotes" image:[UIImage systemImageNamed:@"arrow.2.squarepath"]
+                                       identifier:@"piko.media_swipe_reposts" handler:^(__kindof UIAction *a) {
+        [PikoDefaults() setBool:!on forKey:PMSWRepostsKey];
+        PikoToast(!on ? @"Swiping includes reposts and quotes" : @"Swiping skips reposts and quotes");
+        [gPMSWSession prefetch];
+    }];
+    reposts.state = on ? UIMenuElementStateOn : UIMenuElementStateOff;
+    PMSWLog([NSString stringWithFormat:@"\u2026 menu: + reposts (%@)", on ? @"on" : @"off"]);
+    return [children arrayByAddingObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[ reposts ]]];
+}
+
+%hook UIMenu
++ (UIMenu *)menuWithTitle:(NSString *)title image:(UIImage *)image identifier:(UIMenuIdentifier)identifier options:(UIMenuOptions)options children:(NSArray *)children {
+    return %orig(title, image, identifier, options, PMSWMenuChildren(children, options) ?: children);
+}
++ (UIMenu *)menuWithChildren:(NSArray *)children {
+    return %orig(PMSWMenuChildren(children, 0) ?: children);
+}
+- (UIMenu *)menuByReplacingChildren:(NSArray *)children {
+    return %orig(PMSWMenuChildren(children, ((UIMenu *)self).options) ?: children);
 }
 %end
 
