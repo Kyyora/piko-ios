@@ -549,6 +549,35 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
     return at >= 0 ? at <= 0 : self.mediaCount <= 1;
 }
 
+/// A video's scrubber (X's T1MediaSlider) or any other slider under the touch, with some room around its thin bar.
+static BOOL PMSWOnSlider(UIView *root, UITouch *touch) {
+    for (UIView *v = touch.view; v && v != root; v = v.superview) {
+        NSString *name = NSStringFromClass(v.class);
+        if ([v isKindOfClass:UISlider.class] || [name containsString:@"Slider"] || [name containsString:@"Scrub"]) return YES;
+    }
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
+    while (queue.count) {
+        UIView *v = queue.lastObject;
+        [queue removeLastObject];
+        if (v.hidden || v.alpha < 0.01) continue;
+        if ([v isKindOfClass:UISlider.class]) {
+            CGRect around = CGRectInset(v.bounds, -12, MIN(0, (v.bounds.size.height - 60) / 2));  // at least 60 pt tall
+            if (CGRectContainsPoint(around, [touch locationInView:v])) return YES;
+            continue;
+        }
+        [queue addObjectsFromArray:v.subviews];
+    }
+    return NO;
+}
+
+/// Not from a video's scrubber: seeking stays X's.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
+    if (g != self.pan) return YES;
+    if (!PMSWOnSlider(g.view, touch)) return YES;
+    PMSWLog(@"touch on a slider: no swipe");
+    return NO;
+}
+
 /// X's own drags (closing the viewer, its photo pager) wait until this one has passed on a swipe.
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other {
     return g == self.pan && [other isKindOfClass:UIPanGestureRecognizer.class] && other.view.window == g.view.window;
