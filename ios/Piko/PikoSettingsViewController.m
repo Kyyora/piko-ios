@@ -277,12 +277,14 @@ static NSDictionary *PikoResolve(NSDictionary *row) {
         if ([s[@"section"] isEqualToString:@"Timeline"]) {
             // iOS only (PikoMediaSwipe.x): swiping from post to post in X's media viewer.
             [out addObject:@{ @"title": @"Media viewer swipes", @"rows": @[
-                @{ @"kind": @(PikoRowSwitch), @"key": @"media_swipe_profile", @"title": @"=Swipe through a profile's media",
-                   @"desc": @"=In the media viewer opened from a profile, swipe left or right past a post's last photo or video to open the account's next or previous post with media." },
-                @{ @"kind": @(PikoRowSwitch), @"key": @"media_swipe_timeline", @"title": @"=Swipe from the timeline to the poster's media",
-                   @"desc": @"=In the media viewer opened anywhere else, swipe left or right past a post's photos and videos to open the poster's profile and keep swiping through their posts with media." },
+                @{ @"kind": @(PikoRowSwitch), @"key": @"media_swipe", @"title": @"=Swipe between posts in the media viewer",
+                   @"desc": @"=In the media viewer opened from a profile, swipe left or right past a post's last or first photo or video to open the account's next or previous post with media." },
+                @{ @"kind": @(PikoRowList), @"key": @"media_swipe_elsewhere", @"title": @"=Media viewer opened outside a profile",
+                   @"desc": @"=What the same swipe does in the media viewer opened from the home timeline, a post, search and everywhere else.",
+                   @"options": @[ @[ @"off", @"=Off" ], @[ @"timeline", @"=Next post with media in that timeline" ],
+                                  @[ @"poster", @"=The poster's posts with media" ] ] },
                 @{ @"kind": @(PikoRowSwitch), @"key": @"media_swipe_include_reposts", @"title": @"=Include reposts and quoted posts",
-                   @"desc": @"=Also swipe through posts the account reposted and the posts it quoted." },
+                   @"desc": @"=Also swipe through reposts and the posts that posts quote." },
             ] }];
         }
     }

@@ -9,11 +9,12 @@
 // tapped (X's own path); the cover goes once X's viewer is up. Swipes steeper than 45° stay X's (closing the
 // viewer). Near the end of what the timeline has loaded, it asks for the next page (by scrolling it to its
 // bottom, as a person would).
-// From the viewer opened anywhere else (the home timeline, a post, search), the same swipe goes to the poster's
-// media: under the cover, the poster's profile opens, and the post after the one on screen there (or its first
-// post with media) is opened; from there on it is the profile swipe.
-// Settings (iOS only, "Media viewer swipes"): media_swipe_profile, media_swipe_timeline, and
-// media_swipe_include_reposts, which adds the account's reposts and the posts it quotes.
+// From the viewer opened anywhere else (the home timeline, a post, search), the swipe is off by default; it can go
+// to the next post with media in that same timeline, or to the poster's media: under the cover, the poster's
+// profile opens, and the post after the one on screen there (or its first post with media) is opened; from there
+// on it is the profile swipe. Promoted posts are skipped.
+// Settings (iOS only, "Media viewer swipes"): media_swipe (all of it), media_swipe_elsewhere ("off", "timeline",
+// "poster"), and media_swipe_include_reposts, which adds reposts and the posts they quote.
 //
 // Nothing is kept but the post on screen: the order is read from the timeline at each swipe.
 #import <UIKit/UIKit.h>
@@ -29,8 +30,8 @@
 @end
 
 static NSString *const PMSWRepostsKey = @"media_swipe_include_reposts";
-static NSString *const PMSWProfileKey = @"media_swipe_profile";
-static NSString *const PMSWTimelineKey = @"media_swipe_timeline";
+static NSString *const PMSWEnabledKey = @"media_swipe";
+static NSString *const PMSWElsewhereKey = @"media_swipe_elsewhere";
 
 static id PMSWValue(id obj, NSString *key) {
     if (!obj || obj == NSNull.null || ![obj respondsToSelector:NSSelectorFromString(key)]) return nil;
@@ -158,13 +159,16 @@ static NSArray<PMSWPost *> *PMSWPosts(UIViewController *timeline, long long owne
         NSArray *items = [sections[s] isKindOfClass:NSArray.class] ? sections[s] : PMSWValue(sections[s], @"items");
         if (![items isKindOfClass:NSArray.class]) continue;
         for (NSUInteger i = 0; i < items.count; i++) {
-            id shown = PMSWShown(PMSWStatus(items[i]));
-            if (!shown) continue;
+            id status = PMSWStatus(items[i]);
+            id shown = PMSWShown(status);
+            if (!shown || PMSWValue(items[i], @"promotedContent") || PMSWValue(status, @"promotedContent")) continue;
             NSIndexPath *path = [NSIndexPath indexPathForRow:(NSInteger)i inSection:(NSInteger)s];
+            // On a profile, "from others" is anyone but its account; elsewhere (owner 0), a repost and a quoted post.
             long long author = [PMSWValue(shown, @"fromUserID") longLongValue];
-            PMSWAdd(shown, owner > 0 && author != owner, path, out, seen);
+            BOOL repost = [PMSWValue(shown, @"statusID") longLongValue] != [PMSWValue(status, @"statusID") longLongValue];
+            PMSWAdd(shown, owner > 0 ? author != owner : repost, path, out, seen);
             id quoted = PMSWValue(shown, @"quotedStatus");
-            if (quoted) PMSWAdd(quoted, owner > 0 && [PMSWValue(quoted, @"fromUserID") longLongValue] != owner, path, out, seen);
+            if (quoted) PMSWAdd(quoted, owner <= 0 || [PMSWValue(quoted, @"fromUserID") longLongValue] != owner, path, out, seen);
         }
     }
     return out;
@@ -302,9 +306,8 @@ static CGRect PMSWDrawnVideo(UIView *root) {
 /// - a photo that leaves room for the post's text: between the top bar and that text, which ends 76 pt above the
 ///   bottom bar and grows 17 pt a line (two at most), so more text lifts the photo;
 /// - a taller photo (`tall`): X tucks the text away and centres the photo lower, in the screen above the bar.
-static CGRect PMSWMediaArea(UIView *root, UIView *into, BOOL video, BOOL tall, NSInteger lines) {
-    UIWindow *window = root.window ?: into.window;
-    if (!window) return into.bounds;
+/// The height of X's bottom bar in the viewer (play/pause, speed, sound … for a video), from the screen's bottom.
+static CGFloat PMSWBottomBar(UIView *root, UIWindow *window) {
     CGFloat bar = window.safeAreaInsets.bottom + 49;
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
     while (stack.count) {
@@ -317,6 +320,13 @@ static CGRect PMSWMediaArea(UIView *root, UIView *into, BOOL video, BOOL tall, N
         }
         [stack addObjectsFromArray:v.subviews];
     }
+    return bar;
+}
+
+static CGRect PMSWMediaArea(UIView *root, UIView *into, BOOL video, BOOL tall, NSInteger lines) {
+    UIWindow *window = root.window ?: into.window;
+    if (!window) return into.bounds;
+    CGFloat bar = PMSWBottomBar(root, window);
     CGFloat barTop = window.bounds.size.height - bar, top = 0;
     if (!video) {
         CGFloat text = 52.8 + 17 * MIN(MAX(lines, 0), 2);
@@ -570,9 +580,15 @@ static BOOL PMSWOnSlider(UIView *root, UITouch *touch) {
     return NO;
 }
 
-/// Not from a video's scrubber: seeking stays X's.
+/// Not from a video's scrubber, nor X's bottom bar and just above it (where the scrubber sits): seeking stays X's.
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldReceiveTouch:(UITouch *)touch {
     if (g != self.pan) return YES;
+    UIWindow *window = g.view.window;
+    CGFloat y = [touch locationInView:nil].y;
+    if (window && y > window.bounds.size.height - PMSWBottomBar(g.view, window) - 34) {
+        PMSWLog([NSString stringWithFormat:@"touch at y %.0f, on X's bottom bar: no swipe", y]);
+        return NO;
+    }
     if (!PMSWOnSlider(g.view, touch)) return YES;
     PMSWLog(@"touch on a slider: no swipe");
     return NO;
@@ -1030,23 +1046,23 @@ static id PMSWAccount(UIResponder *r) {
     return nil;
 }
 
-/// A tap on media in a post: the session that follows X's viewer, on a profile or (going to the poster's profile)
-/// anywhere else; nil when the setting for it is off.
+/// A tap on media in a post: the session that follows X's viewer, on a profile or (as the setting says) anywhere
+/// else; nil when it's off there.
 static PMSWSession *PMSWSessionFor(T1StatusPhotoVideoForwardView *view, NSInteger index) {
-    if (PMSWFlag(view, @"isShowingAd", NO)) return nil;
+    if (![PikoDefaults() boolForKey:PMSWEnabledKey] || PMSWFlag(view, @"isShowingAd", NO)) return nil;
     Class timelineClass = objc_getClass("TFNItemsDataViewController");
     UIViewController *timeline = timelineClass ? PMSWController(view, timelineClass) : nil;
     UIViewController *profile = timeline ? PMSWProfile(timeline) : nil;
     id shown = PMSWShown(PMSWStatus(view.viewModel));
     long long sid = [PMSWValue(shown, @"statusID") longLongValue];
     if (sid <= 0 || !timeline) return nil;
-    if (!profile) {
-        if (![PikoDefaults() boolForKey:PMSWTimelineKey]) return nil;
+    NSString *mode = profile ? @"profile" : [PikoDefaults() stringForKey:PMSWElsewhereKey];
+    if ([mode isEqualToString:@"poster"]) {
         id author = PMSWValue(shown, @"fromUser");
         id account = PMSWAccount(view);
         long long owner = [PMSWValue(shown, @"fromUserID") longLongValue];
         NSInteger count = PMSWMediaCount(shown);
-        PMSWLog([NSString stringWithFormat:@"tap on post %lld in %@ (poster %lld)%@", sid, NSStringFromClass(timeline.class), owner,
+        PMSWLog([NSString stringWithFormat:@"tap on post %lld in %@ (to the poster %lld)%@", sid, NSStringFromClass(timeline.class), owner,
                                            author && account && count ? @"" : @": no poster or account"]);
         if (!author || !account || owner <= 0 || count <= 0) return nil;
         PMSWSession *s = [PMSWSession new];
@@ -1059,12 +1075,13 @@ static PMSWSession *PMSWSessionFor(T1StatusPhotoVideoForwardView *view, NSIntege
         s.account = account;
         return s;
     }
-    if (![PikoDefaults() boolForKey:PMSWProfileKey]) return nil;
-    long long owner = [PMSWValue(PMSWValue(profile, @"profileViewControllerUserContext"), @"userID") longLongValue];
+    if (![mode isEqualToString:@"profile"] && ![mode isEqualToString:@"timeline"]) return nil;
+    // On a profile its account's posts; in "timeline", every post with media in the timeline it was opened from.
+    long long owner = profile ? [PMSWValue(PMSWValue(profile, @"profileViewControllerUserContext"), @"userID") longLongValue] : 0;
     PMSWPost *post = nil;
     for (PMSWPost *p in PMSWPosts(timeline, owner))
         if (p.statusID == sid) post = p;
-    PMSWLog([NSString stringWithFormat:@"tap on post %lld in %@ (owner %lld): %@", sid, NSStringFromClass(timeline.class), owner, post ? @"listed" : @"not listed"]);
+    PMSWLog([NSString stringWithFormat:@"tap on post %lld in %@ (%@ %lld): %@", sid, NSStringFromClass(timeline.class), mode, owner, post ? @"listed" : @"not listed"]);
     if (!post) return nil;
     PMSWSession *s = [PMSWSession new];
     s.timeline = timeline;
@@ -1096,5 +1113,5 @@ static PMSWSession *PMSWSessionFor(T1StatusPhotoVideoForwardView *view, NSIntege
 %end
 
 %ctor {
-    [PikoDefaults() registerDefaults:@{PMSWProfileKey : @YES, PMSWTimelineKey : @YES, PMSWRepostsKey : @NO}];
+    [PikoDefaults() registerDefaults:@{PMSWEnabledKey : @YES, PMSWElsewhereKey : @"off", PMSWRepostsKey : @NO}];
 }
