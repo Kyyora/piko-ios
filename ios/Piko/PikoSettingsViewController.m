@@ -279,8 +279,7 @@ static NSDictionary *PikoResolve(NSDictionary *row) {
             [out addObject:@{ @"title": @"Media gallery", @"rows": @[
                 @{ @"kind": @(PikoRowSwitch), @"key": @"media_swipe", @"title": @"=Swipe through account media",
                    @"desc": @"=Swipe left or right to keep going through an account's media without leaving the viewer." },
-                @{ @"kind": @(PikoRowList), @"key": @"media_swipe_elsewhere", @"title": @"=In feeds & search",
-                   @"desc": @"=When you open media from a feed or search, swiping past the last one goes to:",
+                @{ @"kind": @(PikoRowList), @"key": @"media_swipe_elsewhere", @"title": @"=Swiping in feeds & search",
                    @"options": @[ @[ @"x", @"=X default (videos open the account's Videos tab)" ], @[ @"timeline", @"=Next media in this feed" ],
                                   @[ @"poster", @"=More media from the same account" ] ] },
                 @{ @"kind": @(PikoRowSwitch), @"key": @"media_swipe_include_reposts", @"title": @"=Include reposts & quotes",

@@ -339,11 +339,14 @@ static CGFloat PMSWBottomBar(UIView *root, UIWindow *window) {
     return bar;
 }
 
+/// `into` covers the screen; the area is worked out in its own space, as converting from X's window can come out
+/// scaled (seen opening media from a feed).
 static CGRect PMSWMediaArea(UIView *root, UIView *into, BOOL video, BOOL tall, NSInteger lines, BOOL pages) {
-    UIWindow *window = root.window ?: into.window;
+    UIWindow *window = into.window ?: root.window;
     if (!window) return into.bounds;
+    CGSize screen = into.bounds.size;
     CGFloat bar = PMSWBottomBar(root, window);
-    CGFloat barTop = window.bounds.size.height - bar, top = 0;
+    CGFloat barTop = screen.height - bar, top = 0;
     if (!video) {
         // Measured: no text is a 12.4 pt shorter block; a post with more than one photo has its page dots
         // (28 pt) under the photo.
@@ -355,7 +358,7 @@ static CGRect PMSWMediaArea(UIView *root, UIView *into, BOOL video, BOOL tall, N
             barTop = MAX(barTop - 76 - text, top + 100);
         }
     }
-    return [into convertRect:CGRectMake(0, top, window.bounds.size.width, barTop - top) fromView:window];
+    return CGRectMake(0, top, screen.width, barTop - top);
 }
 
 /// Where X will show its photo, in the window, read from its zoom view's own layout (so not thrown off while X's
@@ -511,7 +514,9 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
     NSInteger lines = sw.video ? 0 : PMSWCaptionLines(sw.next.status, sw.stage.bounds.size.width - 16);
     sw.area = PMSWMediaArea(root, sw.stage, sw.video, NO, lines, sw.next.mediaCount > 1);
     sw.tallArea = PMSWMediaArea(root, sw.stage, sw.video, YES, lines, sw.next.mediaCount > 1);
-    PMSWLog([NSString stringWithFormat:@"swipe to post %lld: %@, %ld text lines", sw.next.statusID, sw.video ? @"video" : @"photo", (long)lines]);
+    PMSWLog([NSString stringWithFormat:@"swipe to post %lld: %@, %ld text lines, area %@ (X window %@, stage %@)", sw.next.statusID,
+                                       sw.video ? @"video" : @"photo", (long)lines, NSStringFromCGRect(sw.area),
+                                       NSStringFromCGRect(root.window.bounds), NSStringFromCGRect(sw.stage.bounds)]);
     [self place:sw];
 }
 
@@ -857,7 +862,9 @@ static BOOL PMSWOnSlider(UIView *root, UITouch *touch) {
     CGRect target = CGRectNull;
     if (!sw.failed && sw.photo.image) {
         CGRect drawn = PMSWDrawnVideo(self.viewer.view);
-        if (!CGRectIsNull(drawn)) target = [sw.stage convertRect:drawn fromView:nil];
+        CGFloat sw0 = sw.stage.bounds.size.width;
+        if (!CGRectIsNull(drawn) && fabs(CGRectGetMidX(drawn) - sw0 / 2) < 1.5 && drawn.size.width > sw0 - 1.5)
+            target = [sw.stage convertRect:drawn fromView:nil];
         CGRect photo = CGRectIsNull(target) ? PMSWLaidOutPhoto(self.viewer.view) : CGRectNull;
         CGFloat w = sw.stage.bounds.size.width;
         if (!CGRectIsNull(photo) && fabs(CGRectGetMidX(photo) - w / 2) < 1.5) target = [sw.stage convertRect:photo fromView:nil];
