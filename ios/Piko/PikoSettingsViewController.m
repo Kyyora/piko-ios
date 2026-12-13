@@ -277,14 +277,14 @@ static NSDictionary *PikoResolve(NSDictionary *row) {
         if ([s[@"section"] isEqualToString:@"Timeline"]) {
             // iOS only (PikoMediaSwipe.x): swiping from post to post in X's media viewer.
             [out addObject:@{ @"title": @"Media viewer swipes", @"rows": @[
-                @{ @"kind": @(PikoRowSwitch), @"key": @"media_swipe", @"title": @"=Swipe between posts in the media viewer",
-                   @"desc": @"=In the media viewer opened from a profile, swipe left or right past a post's last or first photo or video to open the account's next or previous post with media." },
-                @{ @"kind": @(PikoRowList), @"key": @"media_swipe_elsewhere", @"title": @"=Media viewer opened outside a profile",
-                   @"desc": @"=What the same swipe does in the media viewer opened from the home timeline, a post, search and everywhere else.",
-                   @"options": @[ @[ @"off", @"=Off" ], @[ @"timeline", @"=Next post with media in that timeline" ],
-                                  @[ @"poster", @"=The poster's posts with media" ] ] },
-                @{ @"kind": @(PikoRowSwitch), @"key": @"media_swipe_include_reposts", @"title": @"=Include reposts and quoted posts",
-                   @"desc": @"=Also swipe through reposts and the posts that posts quote." },
+                @{ @"kind": @(PikoRowSwitch), @"key": @"media_swipe", @"title": @"=Swipe to the next post",
+                   @"desc": @"=When you open a photo or video from a profile, swipe past the last one to see that account's next post with media." },
+                @{ @"kind": @(PikoRowList), @"key": @"media_swipe_elsewhere", @"title": @"=Outside of profiles",
+                   @"desc": @"=Where swiping goes when you open a photo or video from the home feed, search or anywhere else.",
+                   @"options": @[ @[ @"off", @"=Off" ], @[ @"timeline", @"=Next post in the same feed" ],
+                                  @[ @"poster", @"=The poster's profile" ] ] },
+                @{ @"kind": @(PikoRowSwitch), @"key": @"media_swipe_include_reposts", @"title": @"=Include reposts and quotes",
+                   @"desc": @"=Also swipe through reposted and quoted posts." },
             ] }];
         }
     }
