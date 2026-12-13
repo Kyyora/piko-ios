@@ -1,0 +1,163 @@
+#!/var/jb/bin/sh
+# piko-jb-update: Piko as a tweak on a rootless jailbreak (Dopamine, palera1n), injected into the App Store X next
+# to NeoFreeBird's own .deb, with no IPA installed. It takes the latest Piko release from GitHub, checks the IPA
+# against the release's SHA256SUMS, takes Piko.dylib and Piko.bundle out of it and installs them as a rootless .deb
+# (app.piko.ios). Nothing happens when that version is already installed.
+#
+#   piko-jb-update            install or update
+#   piko-jb-update --force    reinstall the latest release even when it is installed
+#
+# The same Piko.dylib works in both: inside the app it is the IPA's Frameworks/Piko.dylib; as a tweak its sideload
+# fix stays off (PikoSideload.x only acts when Piko lies inside the app's own folder) and Piko.bundle is found in
+# /var/jb/Library/Application Support (PikoBridge.m). Voice-note noise removal (PikoDenoise.dylib) and the lazy FLEX
+# are looked up in the app's Frameworks only, so the first is off here; NeoFreeBird's .deb loads FLEX itself.
+#
+# app.piko.jb-update.plist runs this every 3 hours. A running X keeps the old Piko until it is relaunched.
+set -eu
+export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+
+REPO="${PIKO_REPO:-24bit192kHz/piko-ios}"
+PKG=app.piko.ios
+JB=/var/jb
+FILTER=com.atebits.Tweetie2
+
+force=0
+[ "${1:-}" = "--force" ] && force=1
+[ "$(id -u)" = 0 ] || exec sudo "$0" "$@"
+
+lock=/var/tmp/piko-jb-update.lock
+mkdir "$lock" 2>/dev/null || { echo "piko-jb-update is already running"; exit 0; }
+work="$(mktemp -d /var/tmp/piko-jb.XXXXXX)"
+trap 'rm -rf "$work"; rmdir "$lock"' EXIT
+trap 'exit 1' INT TERM
+
+echo "$(date '+%F %T') checking $REPO"
+curl -fsSL --retry 2 -H 'Accept: application/vnd.github+json' \
+  "https://api.github.com/repos/$REPO/releases/latest" -o "$work/release.json"
+tag="$(jq -r '.tag_name // empty' "$work/release.json")"
+ipa_name="$(jq -r '[.assets[] | select(.name | endswith(".ipa"))][0].name // empty' "$work/release.json")"
+ipa_url="$(jq -r '[.assets[] | select(.name | endswith(".ipa"))][0].browser_download_url // empty' "$work/release.json")"
+sums_url="$(jq -r '[.assets[] | select(.name | startswith("SHA256SUMS"))][0].browser_download_url // empty' "$work/release.json")"
+[ -n "$tag" ] && [ -n "$ipa_url" ] || { echo "no release with an .ipa in $REPO" >&2; exit 1; }
+# v3.11.1-plus.22 (the tag) → 3.11.1.22 (the version Piko itself reports, PikoUpdates.m)
+version="$(printf '%s' "$tag" | sed -E 's/^v//; s/-[A-Za-z]+\././')"
+
+installed="$(dpkg-query -W -f='${Version}' "$PKG" 2>/dev/null || true)"
+if [ "$force" = 0 ] && [ -n "$installed" ] && dpkg --compare-versions "$version" le "$installed"; then
+  echo "Piko $installed is up to date"
+  exit 0
+fi
+
+full_download() {  # the whole IPA (~300 MB), checked against the release's SHA256SUMS
+  echo "downloading $ipa_name ($tag)"
+  curl -fsSL --retry 2 -o "$work/piko.ipa" "$ipa_url"
+  if [ -n "$sums_url" ]; then
+    curl -fsSL --retry 2 -o "$work/SHA256SUMS" "$sums_url"
+    want=""  # no awk on a stock Procursus install
+    while read -r h f; do [ "${f#\*}" = "$ipa_name" ] && want="$h"; done < "$work/SHA256SUMS"
+    got="$(sha256sum "$work/piko.ipa" | cut -d' ' -f1)"
+    [ -n "$want" ] && [ "$want" = "$got" ] || { echo "$ipa_name: SHA-256 $got is not the release's ($want)" >&2; exit 1; }
+  else
+    echo "warning: $tag has no SHA256SUMS: the IPA is not checked" >&2
+  fi
+  unzip -q "$work/piko.ipa" 'Payload/*.app/Frameworks/Piko.dylib' 'Payload/*.app/Piko.bundle/*' -d "$work/ipa"
+  rm -f "$work/piko.ipa"
+  app="$(ls -d "$work"/ipa/Payload/*.app | head -1)"
+  mv "$app/Frameworks/Piko.dylib" "$app/Piko.bundle" "$work/x/"
+}
+
+# Only Piko's part of the IPA (~10 MB), read in place with HTTP ranges (zipfile checks each file's CRC-32); the whole
+# IPA when that fails or there is no python3.
+rm -rf "$work/x" && mkdir -p "$work/x"
+if ! { command -v python3 >/dev/null && echo "fetching Piko from $ipa_name ($tag)" &&
+       python3 -I - "$ipa_url" "$work/x" <<'PY'
+import http.client, os, shutil, sys, time, urllib.request, zipfile
+
+class Remote:
+    """A read-only file over HTTP ranges, read ahead in 4 MB pieces."""
+    AHEAD = 4 << 20
+
+    def __init__(self, url):
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Range": "bytes=0-0"}), timeout=60) as r:
+            if r.status != 206:
+                raise OSError("no range requests")
+            self.url, self.size = r.geturl(), int(r.headers["Content-Range"].rsplit("/", 1)[1])
+        self.pos, self.start, self.buf = 0, 0, b""
+
+    def seekable(self): return True
+    def tell(self): return self.pos
+
+    def seek(self, off, whence=0):
+        self.pos = off if whence == 0 else self.pos + off if whence == 1 else self.size + off
+        return self.pos
+
+    def read(self, n=-1):
+        n = self.size - self.pos if n is None or n < 0 else min(n, self.size - self.pos)
+        if n <= 0:
+            return b""
+        if not (self.start <= self.pos and self.pos + n <= self.start + len(self.buf)):
+            stop = min(self.size, self.pos + max(n, self.AHEAD))
+            req = urllib.request.Request(self.url, headers={"Range": "bytes=%d-%d" % (self.pos, stop - 1)})
+            for attempt in range(4):  # a slow or dropped request is retried, not the whole update
+                try:
+                    with urllib.request.urlopen(req, timeout=60) as r:
+                        if r.status != 206:
+                            raise OSError("no range requests")
+                        buf = r.read()
+                    if len(buf) != stop - self.pos:
+                        raise OSError("short read")
+                    break
+                except (OSError, http.client.HTTPException):
+                    if attempt == 3:
+                        raise
+                    time.sleep(2 + 3 * attempt)
+            self.start, self.buf = self.pos, buf
+        data = self.buf[self.pos - self.start:self.pos - self.start + n]
+        self.pos += len(data)
+        return data
+
+url, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(Remote(url)) as z:
+    for info in z.infolist():
+        parts = info.filename.split("/")
+        if len(parts) < 3 or parts[0] != "Payload" or not parts[1].endswith(".app") or info.is_dir():
+            continue
+        rest = parts[2:]
+        if rest == ["Frameworks", "Piko.dylib"] or (rest[0] == "Piko.bundle" and len(rest) > 1):
+            dest = os.path.join(out, *rest[-1:] if rest[0] == "Frameworks" else rest)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with z.open(info) as src, open(dest, "wb") as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+PY
+     } || [ ! -s "$work/x/Piko.dylib" ] || [ ! -d "$work/x/Piko.bundle" ]; then
+  echo "could not read Piko out of the IPA in place: downloading all of it"
+  rm -rf "$work/x" && mkdir -p "$work/x"
+  full_download
+fi
+[ -s "$work/x/Piko.dylib" ] && [ -d "$work/x/Piko.bundle" ] || { echo "no Piko.dylib or Piko.bundle in $ipa_name" >&2; exit 1; }
+
+root="$work/deb"
+lib="$root$JB/Library/MobileSubstrate/DynamicLibraries"
+mkdir -p "$root/DEBIAN" "$lib" "$root$JB/Library/Application Support"
+cp "$work/x/Piko.dylib" "$lib/Piko.dylib"
+ldid -S "$lib/Piko.dylib"  # a fresh ad-hoc signature, whatever the IPA's signing left on it
+printf '{ Filter = { Bundles = ( "%s" ); }; }\n' "$FILTER" > "$lib/Piko.plist"
+cp -R "$work/x/Piko.bundle" "$root$JB/Library/Application Support/Piko.bundle"
+cat > "$root/DEBIAN/control" <<EOF
+Package: $PKG
+Name: Piko
+Version: $version
+Architecture: iphoneos-arm64
+Depends: mobilesubstrate
+Section: Tweaks
+Maintainer: piko
+Author: piko
+Description: Piko's filters for X, from the $tag release ($ipa_name), installed by piko-jb-update. Pairs with NeoFreeBird.
+EOF
+chown -R 0:0 "$root"
+find "$root" -type d -exec chmod 0755 {} +
+find "$root" -type f -exec chmod 0644 {} +
+
+dpkg-deb -b "$root" "$work/piko.deb" >/dev/null
+dpkg -i "$work/piko.deb"
+echo "Piko $version installed${installed:+ (was $installed)}; relaunch X to load it"
