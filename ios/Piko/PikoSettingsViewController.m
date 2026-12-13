@@ -281,7 +281,7 @@ static NSDictionary *PikoResolve(NSDictionary *row) {
                    @"desc": @"=On a profile, keep swiping after a post's last photo or video to see the account's next post." },
                 @{ @"kind": @(PikoRowList), @"key": @"media_swipe_elsewhere", @"title": @"=Outside of profiles",
                    @"desc": @"=Where swiping goes when you open a photo or video from the home feed, search or anywhere else.",
-                   @"options": @[ @[ @"off", @"=Off" ], @[ @"timeline", @"=Next post in the same feed" ],
+                   @"options": @[ @[ @"x", @"=X's default (opens the profile)" ], @[ @"timeline", @"=Next post in the same feed" ],
                                   @[ @"poster", @"=The poster's profile" ] ] },
                 @{ @"kind": @(PikoRowSwitch), @"key": @"media_swipe_include_reposts", @"title": @"=Include reposts and quotes",
                    @"desc": @"=Also swipe through reposted and quoted posts." },

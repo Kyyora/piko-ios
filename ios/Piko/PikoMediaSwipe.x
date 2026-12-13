@@ -9,11 +9,12 @@
 // tapped (X's own path); the cover goes once X's viewer is up. Swipes steeper than 45° stay X's (closing the
 // viewer). Near the end of what the timeline has loaded, it asks for the next page (by scrolling it to its
 // bottom, as a person would).
-// From the viewer opened anywhere else (the home timeline, a post, search), the swipe is off by default; it can go
+// From the viewer opened anywhere else (the home timeline, a post, search), it is X's by default (X's own swipe on a
+// video opens the poster's profile, ImmersiveProfileSwipePluginView); it can go
 // to the next post with media in that same timeline, or to the poster's media: under the cover, the poster's
 // profile opens, and the post after the one on screen there (or its first post with media) is opened; from there
 // on it is the profile swipe. Promoted posts are skipped.
-// Settings (iOS only, "Media swiping"): media_swipe (all of it), media_swipe_elsewhere ("off", "timeline",
+// Settings (iOS only, "Media swiping"): media_swipe (all of it), media_swipe_elsewhere ("x", "timeline",
 // "poster"), and media_swipe_include_reposts, which adds reposts and the posts they quote; that one is also in the
 // viewer's "…" menu.
 //
@@ -1198,5 +1199,5 @@ static NSArray *PMSWMenuChildren(NSArray *children, UIMenuOptions options) {
 %end
 
 %ctor {
-    [PikoDefaults() registerDefaults:@{PMSWEnabledKey : @YES, PMSWElsewhereKey : @"off", PMSWRepostsKey : @NO}];
+    [PikoDefaults() registerDefaults:@{PMSWEnabledKey : @YES, PMSWElsewhereKey : @"x", PMSWRepostsKey : @NO}];
 }
