@@ -36,6 +36,12 @@ static NSString *const PMSWRepostsKey = @"media_swipe_include_reposts";
 static NSString *const PMSWEnabledKey = @"media_swipe";
 static NSString *const PMSWElsewhereKey = @"media_swipe_elsewhere";
 
+/// media_swipe_elsewhere's choices, as Piko's settings name them.
+static NSArray<NSArray<NSString *> *> *PMSWElsewhereOptions(void) {
+    return @[ @[ @"x", @"X default (videos open the account's Videos tab)" ], @[ @"timeline", @"Next media in this feed" ],
+              @[ @"poster", @"More media from the same account" ] ];
+}
+
 static id PMSWValue(id obj, NSString *key) {
     if (!obj || obj == NSNull.null || ![obj respondsToSelector:NSSelectorFromString(key)]) return nil;
     @try {
@@ -197,6 +203,11 @@ static NSArray<PMSWPost *> *PMSWPosts(UIViewController *timeline, long long owne
 // Opened outside a profile: a swipe goes to the poster's profile (`timeline` is where the viewer was opened).
 @property (nonatomic) BOOL fromElsewhere;
 @property (nonatomic, strong) id author, account;
+// Opened outside a profile (and not yet moved into one): what the swipe does there follows media_swipe_elsewhere,
+// which can change while the viewer is up ("…" menu). `off`: X's own swipe.
+@property (nonatomic) BOOL outside, off;
+@property (nonatomic, weak) UIViewController *feed;
+@property (nonatomic, strong) id shown;  // the post on screen
 @property (nonatomic) CGPoint touchAt;  // the last touch on the viewer (screen), for its "…" menu
 @property (nonatomic) CFAbsoluteTime touchTime;
 @end
@@ -471,6 +482,26 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
     [viewer.view addGestureRecognizer:pan];
     self.pan = pan;
     PMSWLog([NSString stringWithFormat:@"attached to %@ (post %lld, %ld media)", NSStringFromClass(viewer.class), self.statusID, (long)self.mediaCount]);
+#ifdef PIKO_DEV
+    // What X shows around the media (the account row among it), once it's laid out.
+    __weak UIViewController *weakViewer = viewer;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UIView *root = weakViewer.view;
+        if (!root.window) return;
+        NSMutableString *info = [NSMutableString string];
+        NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+        while (stack.count) {
+            UIView *v = stack.lastObject;
+            [stack removeLastObject];
+            NSString *name = NSStringFromClass(v.class);
+            if ([name hasSuffix:@"PluginView"] || [name containsString:@"Author"] || [name containsString:@"Attribution"])
+                [info appendFormat:@" %@ y=%.0f h=%.0f a=%.2f%@;", [name componentsSeparatedByString:@"Swift"].lastObject,
+                                   [v convertRect:v.bounds toView:nil].origin.y, v.bounds.size.height, v.alpha, v.hidden ? @" hidden" : @""];
+            [stack addObjectsFromArray:v.subviews];
+        }
+        PMSWLog([@"viewer parts:" stringByAppendingString:info]);
+    });
+#endif
 }
 
 /// Readies the page for the next post: where X will lay its photo or video out.
@@ -513,6 +544,7 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
 
 /// Fetches the photos either side ahead, so a swipe shows them at once.
 - (void)prefetch {
+    if (self.off) return;
     if (!self.images) self.images = [NSMutableDictionary dictionary];
     for (NSNumber *n in @[ @1, @-1 ]) {
         PMSWPost *p = [self postAt:n.integerValue];
@@ -557,7 +589,7 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
 /// Sideways only (flatter than 45°), at the post's ends (X's own swipes between its photos stay), unzoomed.
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
     if (g != self.pan) return YES;
-    if (self.moving || self.swipe || !self.timeline || !self.viewer || ![self onOpenedPost]) return NO;
+    if (self.off || self.moving || self.swipe || !self.timeline || !self.viewer || ![self onOpenedPost]) return NO;
     CGPoint t = [self.pan translationInView:g.view], v = [self.pan velocityInView:g.view];
     CGFloat x = t.x + v.x * 0.03, y = t.y + v.y * 0.03;
     if (fabs(x) <= fabs(y) || x == 0) return NO;
@@ -853,8 +885,8 @@ static BOOL PMSWOnSlider(UIView *root, UITouch *touch) {
             UIView *v = stack.lastObject;
             [stack removeLastObject];
             NSString *name = NSStringFromClass(v.class);
-            for (NSString *want in @[ @"StatusPluginView", @"ReplyBarPluginView", @"BottomBarControls", @"VideoExtensionPluginView" ])
-                if ([name hasSuffix:want])
+            if ([name hasSuffix:@"PluginView"] || [name hasSuffix:@"BottomBarControls"] || [name containsString:@"Author"])
+                for (NSString *want in @[ [name componentsSeparatedByString:@"Swift"].lastObject ])
                     [info appendFormat:@" %@ %@ a=%.2f h=%d;", want, NSStringFromCGRect([v convertRect:v.bounds toView:nil]), v.alpha, v.hidden];
             [stack addObjectsFromArray:v.subviews];
         }
@@ -981,6 +1013,7 @@ static UIViewController *PMSWProfileTimeline(UIViewController *vc, long long own
         // From here on it is the profile's swipe.
         self.timeline = timeline;
         self.fromElsewhere = NO;
+        self.outside = NO;
         sw.next = next;
         sw.index = sw.step > 0 || at < 0 ? 0 : next.mediaCount - 1;
         sw.key = PMSWKey(next.statusID, sw.index);
@@ -1054,9 +1087,32 @@ static UIViewController *PMSWProfileTimeline(UIViewController *vc, long long own
     return nil;
 }
 
+/// Outside a profile: sets the swipe up as media_swipe_elsewhere says, for the post on screen.
+- (void)applyMode {
+    if (!self.outside) return;
+    NSString *mode = [PikoDefaults() stringForKey:PMSWElsewhereKey];
+    UIViewController *feed = self.feed;
+    self.timeline = feed;
+    self.off = YES;
+    self.fromElsewhere = NO;
+    self.owner = 0;
+    if ([mode isEqualToString:@"timeline"]) {
+        for (PMSWPost *p in PMSWPosts(feed, 0))
+            if (p.statusID == self.statusID) self.off = NO;  // listed in the feed
+    } else if ([mode isEqualToString:@"poster"]) {
+        self.author = PMSWValue(self.shown, @"fromUser");
+        self.owner = [PMSWValue(self.shown, @"fromUserID") longLongValue];
+        self.fromElsewhere = YES;
+        self.off = !self.author || !self.account || self.owner <= 0;
+    }
+    PMSWLog([NSString stringWithFormat:@"outside a profile, post %lld: %@%@", self.statusID, mode, self.off ? @" (X's swipe)" : @""]);
+    if (!self.off && self.viewer) [self prefetch];
+}
+
 /// Taps a post's media, as a person would: X opens its viewer.
 - (void)tap:(T1StatusPhotoVideoForwardView *)media post:(PMSWPost *)post index:(NSInteger)index {
     self.statusID = post.statusID;
+    self.shown = post.status;
     self.mediaCount = post.mediaCount;
     gPMSWReplaying = YES;
     @try {
@@ -1104,32 +1160,24 @@ static PMSWSession *PMSWSessionFor(T1StatusPhotoVideoForwardView *view, NSIntege
     id shown = PMSWShown(PMSWStatus(view.viewModel));
     long long sid = [PMSWValue(shown, @"statusID") longLongValue];
     if (sid <= 0 || !timeline) return nil;
-    NSString *mode = profile ? @"profile" : [PikoDefaults() stringForKey:PMSWElsewhereKey];
-    if ([mode isEqualToString:@"poster"]) {
-        id author = PMSWValue(shown, @"fromUser");
-        id account = PMSWAccount(view);
-        long long owner = [PMSWValue(shown, @"fromUserID") longLongValue];
-        NSInteger count = PMSWMediaCount(shown);
-        PMSWLog([NSString stringWithFormat:@"tap on post %lld in %@ (to the poster %lld)%@", sid, NSStringFromClass(timeline.class), owner,
-                                           author && account && count ? @"" : @": no poster or account"]);
-        if (!author || !account || owner <= 0 || count <= 0) return nil;
+    if (!profile) {
         PMSWSession *s = [PMSWSession new];
-        s.timeline = timeline;
-        s.owner = owner;
+        s.outside = YES;
+        s.feed = timeline;
         s.statusID = sid;
-        s.mediaCount = count;
-        s.fromElsewhere = YES;
-        s.author = author;
-        s.account = account;
+        s.shown = shown;
+        s.mediaCount = PMSWMediaCount(shown);
+        s.account = PMSWAccount(view);
+        PMSWLog([NSString stringWithFormat:@"tap on post %lld in %@", sid, NSStringFromClass(timeline.class)]);
+        if (s.mediaCount <= 0) return nil;
+        [s applyMode];
         return s;
     }
-    if (![mode isEqualToString:@"profile"] && ![mode isEqualToString:@"timeline"]) return nil;
-    // On a profile its account's posts; in "timeline", every post with media in the timeline it was opened from.
-    long long owner = profile ? [PMSWValue(PMSWValue(profile, @"profileViewControllerUserContext"), @"userID") longLongValue] : 0;
+    long long owner = [PMSWValue(PMSWValue(profile, @"profileViewControllerUserContext"), @"userID") longLongValue];
     PMSWPost *post = nil;
     for (PMSWPost *p in PMSWPosts(timeline, owner))
         if (p.statusID == sid) post = p;
-    PMSWLog([NSString stringWithFormat:@"tap on post %lld in %@ (%@ %lld): %@", sid, NSStringFromClass(timeline.class), mode, owner, post ? @"listed" : @"not listed"]);
+    PMSWLog([NSString stringWithFormat:@"tap on post %lld in %@ (profile %lld): %@", sid, NSStringFromClass(timeline.class), owner, post ? @"listed" : @"not listed"]);
     if (!post) return nil;
     PMSWSession *s = [PMSWSession new];
     s.timeline = timeline;
@@ -1162,39 +1210,74 @@ static PMSWSession *PMSWSessionFor(T1StatusPhotoVideoForwardView *view, NSIntege
 
 #pragma mark The viewer's "…" menu
 
-/// X's menu from the viewer's "…" (top right) just tapped, with a swipe on: its entries with "Include reposts and
-/// quotes" added (the setting of the same name), or nil to keep X's.
-static NSArray *PMSWMenuChildren(NSArray *children, UIMenuOptions options) {
+/// X's "…" sheet (TFNMenuSheetViewController) about to be made for the viewer: the swipe's two settings to add at
+/// its end (the same settings as in Piko's settings), or nil to keep X's.
+static NSArray *PMSWSheetItems(void) {
     PMSWSession *s = gPMSWSession;
     UIWindow *window = s.viewer.view.window;
-    if (!window || (options & UIMenuOptionsDisplayInline) || ![children isKindOfClass:NSArray.class] || !children.count) return nil;
-    CGSize size = window.bounds.size;
-    BOOL topRight = s.touchAt.y < window.safeAreaInsets.top + 70 && s.touchAt.x > size.width * 0.6;
-    if (!topRight || CFAbsoluteTimeGetCurrent() - s.touchTime > 1.5) return nil;
-    for (UIMenuElement *e in children)
-        if ([e isKindOfClass:UIAction.class] && [((UIAction *)e).identifier isEqualToString:@"piko.media_swipe_reposts"]) return nil;
-    s.touchTime = 0;  // once per tap: not in the submenus X builds next
-    BOOL on = [PikoDefaults() boolForKey:PMSWRepostsKey];
-    UIAction *reposts = [UIAction actionWithTitle:@"Include reposts and quotes" image:[UIImage systemImageNamed:@"arrow.2.squarepath"]
-                                       identifier:@"piko.media_swipe_reposts" handler:^(__kindof UIAction *a) {
-        [PikoDefaults() setBool:!on forKey:PMSWRepostsKey];
-        PikoToast(!on ? @"Swiping includes reposts and quotes" : @"Swiping skips reposts and quotes");
-        [gPMSWSession prefetch];
-    }];
-    reposts.state = on ? UIMenuElementStateOn : UIMenuElementStateOff;
-    PMSWLog([NSString stringWithFormat:@"\u2026 menu: + reposts (%@)", on ? @"on" : @"off"]);
-    return [children arrayByAddingObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[ reposts ]]];
+    Class item = objc_getClass("TFNMenuSheetActionItem");
+    if (!window || !item || PMSWTop(window) != s.viewer) return nil;
+    double age = CFAbsoluteTimeGetCurrent() - s.touchTime;
+    BOOL topRight = s.touchAt.y < window.safeAreaInsets.top + 90 && s.touchAt.x > window.bounds.size.width * 0.5;
+    PMSWLog([NSString stringWithFormat:@"menu sheet over the viewer (last touch %@ %.1fs ago)", NSStringFromCGPoint(s.touchAt), age]);
+    if (age < 3 && !topRight) return nil;  // another button's sheet
+    s.touchTime = 0;
+    s.touchAt = CGPointMake(-1, 1e6);  // once per tap: X may make the sheet in steps
+    NSMutableArray *out = [NSMutableArray array];
+    SEL header = NSSelectorFromString(@"sectionHeaderWithTitle:");
+    SEL toggle = NSSelectorFromString(@"switchWithTitle:subtitle:imageName:initialState:switchToggleAction:");
+    SEL pick = NSSelectorFromString(@"singleSelectCheckmarkWithTitle:subtitle:imageName:selected:action:");
+    if ([item respondsToSelector:header]) [out addObject:((id (*)(id, SEL, id))objc_msgSend)(item, header, @"Media gallery")];
+    if ([item respondsToSelector:toggle]) {
+        BOOL on = [PikoDefaults() boolForKey:PMSWRepostsKey];
+        void (^flip)(void) = ^{
+            BOOL now = ![PikoDefaults() boolForKey:PMSWRepostsKey];
+            [PikoDefaults() setBool:now forKey:PMSWRepostsKey];
+            PMSWLog([NSString stringWithFormat:@"reposts & quotes: %@", now ? @"on" : @"off"]);
+            [gPMSWSession prefetch];
+        };
+        [out addObject:((id (*)(id, SEL, id, id, id, BOOL, id))objc_msgSend)(item, toggle, @"Include reposts & quotes", nil, nil, on, flip)];
+    }
+    if (s.outside && [item respondsToSelector:pick]) {
+        if ([item respondsToSelector:header]) [out addObject:((id (*)(id, SEL, id))objc_msgSend)(item, header, @"In feeds & search")];
+        NSString *mode = [PikoDefaults() stringForKey:PMSWElsewhereKey];
+        for (NSArray<NSString *> *o in PMSWElsewhereOptions()) {
+            NSString *value = o[0], *label = o[1];
+            void (^choose)(void) = ^{
+                [PikoDefaults() setObject:value forKey:PMSWElsewhereKey];
+                [gPMSWSession applyMode];
+            };
+            [out addObject:((id (*)(id, SEL, id, id, id, BOOL, id))objc_msgSend)(item, pick, label, nil, nil, [mode isEqualToString:value], choose)];
+        }
+    }
+    PMSWLog([NSString stringWithFormat:@"menu sheet: + %lu entries", (unsigned long)out.count]);
+    return out.count ? out : nil;
 }
 
-%hook UIMenu
-+ (UIMenu *)menuWithTitle:(NSString *)title image:(UIImage *)image identifier:(UIMenuIdentifier)identifier options:(UIMenuOptions)options children:(NSArray *)children {
-    return %orig(title, image, identifier, options, PMSWMenuChildren(children, options) ?: children);
+%hook TFNMenuSheetViewController
+- (id)initWithActionItems:(NSArray *)items {
+    NSArray *mine = PMSWSheetItems();
+    return %orig(mine ? [items ?: @[] arrayByAddingObjectsFromArray:mine] : items);
 }
-+ (UIMenu *)menuWithChildren:(NSArray *)children {
-    return %orig(PMSWMenuChildren(children, 0) ?: children);
+- (id)initWithTitle:(NSString *)title actionItems:(NSArray *)items {
+    NSArray *mine = PMSWSheetItems();
+    return %orig(title, mine ? [items ?: @[] arrayByAddingObjectsFromArray:mine] : items);
 }
-- (UIMenu *)menuByReplacingChildren:(NSArray *)children {
-    return %orig(PMSWMenuChildren(children, ((UIMenu *)self).options) ?: children);
+- (id)initWithMessage:(id)message actionItems:(NSArray *)items {
+    NSArray *mine = PMSWSheetItems();
+    return %orig(message, mine ? [items ?: @[] arrayByAddingObjectsFromArray:mine] : items);
+}
+- (id)initWithTitle:(NSString *)title titleStyle:(long long)style actionItems:(NSArray *)items {
+    NSArray *mine = PMSWSheetItems();
+    return %orig(title, style, mine ? [items ?: @[] arrayByAddingObjectsFromArray:mine] : items);
+}
+- (id)initWithTitle:(NSString *)title message:(id)message actionItemSections:(NSArray *)sections {
+    NSArray *mine = PMSWSheetItems();
+    return %orig(title, message, mine ? [sections ?: @[] arrayByAddingObject:mine] : sections);
+}
+- (id)initWithTitle:(NSString *)title message:(id)message messageIconName:(NSString *)icon actionItemSections:(NSArray *)sections {
+    NSArray *mine = PMSWSheetItems();
+    return %orig(title, message, icon, mine ? [sections ?: @[] arrayByAddingObject:mine] : sections);
 }
 %end
 
