@@ -278,7 +278,7 @@ static NSDictionary *PikoResolve(NSDictionary *row) {
             // iOS only (PikoMediaSwipe.x): swiping from post to post in X's media viewer.
             [out addObject:@{ @"title": @"Media swiping", @"rows": @[
                 @{ @"kind": @(PikoRowSwitch), @"key": @"media_swipe", @"title": @"=Swipe to next post",
-                   @"desc": @"=On a profile, swipe past a post's last photo or video to open the account's next post." },
+                   @"desc": @"=On a profile, keep swiping after a post's last photo or video to see the account's next post." },
                 @{ @"kind": @(PikoRowList), @"key": @"media_swipe_elsewhere", @"title": @"=Outside of profiles",
                    @"desc": @"=Where swiping goes when you open a photo or video from the home feed, search or anywhere else.",
                    @"options": @[ @[ @"off", @"=Off" ], @[ @"timeline", @"=Next post in the same feed" ],

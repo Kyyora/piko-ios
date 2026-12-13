@@ -19,6 +19,7 @@
 //
 // Nothing is kept but the post on screen: the order is read from the timeline at each swipe.
 #import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import "PikoBridge.h"
@@ -326,13 +327,16 @@ static CGFloat PMSWBottomBar(UIView *root, UIWindow *window) {
     return bar;
 }
 
-static CGRect PMSWMediaArea(UIView *root, UIView *into, BOOL video, BOOL tall, NSInteger lines) {
+static CGRect PMSWMediaArea(UIView *root, UIView *into, BOOL video, BOOL tall, NSInteger lines, BOOL pages) {
     UIWindow *window = root.window ?: into.window;
     if (!window) return into.bounds;
     CGFloat bar = PMSWBottomBar(root, window);
     CGFloat barTop = window.bounds.size.height - bar, top = 0;
     if (!video) {
-        CGFloat text = 52.8 + 17 * MIN(MAX(lines, 0), 2);
+        // Measured: no text is a 12.4 pt shorter block; a post with more than one photo has its page dots
+        // (28 pt) under the photo.
+        CGFloat text = lines <= 0 ? 40.4 : 52.8 + 17 * MIN(lines, 2);
+        if (pages) text += 28;
         if (tall) top = window.safeAreaInsets.top - 19;
         else {
             top = window.safeAreaInsets.top + 60;
@@ -473,8 +477,8 @@ static NSString *PMSWKey(long long statusID, NSInteger index) {
     UIView *root = self.viewer.view ?: sw.stage;
     sw.video = PMSWIsVideo(sw.next.status, sw.index);
     NSInteger lines = sw.video ? 0 : PMSWCaptionLines(sw.next.status, sw.stage.bounds.size.width - 16);
-    sw.area = PMSWMediaArea(root, sw.stage, sw.video, NO, lines);
-    sw.tallArea = PMSWMediaArea(root, sw.stage, sw.video, YES, lines);
+    sw.area = PMSWMediaArea(root, sw.stage, sw.video, NO, lines, sw.next.mediaCount > 1);
+    sw.tallArea = PMSWMediaArea(root, sw.stage, sw.video, YES, lines, sw.next.mediaCount > 1);
     PMSWLog([NSString stringWithFormat:@"swipe to post %lld: %@, %ld text lines", sw.next.statusID, sw.video ? @"video" : @"photo", (long)lines]);
     [self place:sw];
 }
@@ -870,7 +874,44 @@ static BOOL PMSWOnSlider(UIView *root, UITouch *touch) {
     } completion:^(BOOL finished) {
         cover.hidden = YES;  // the block holds the window until here
     }];
+#ifdef PIKO_DEV
+    [self checkLoaded:sw.next.statusID video:sw.video at:CFAbsoluteTimeGetCurrent() wait:1];
+#endif
 }
+
+#ifdef PIKO_DEV
+/// Logs whether X's viewer has the post's photo or video on screen yet (1, 3 and 6 s after the swipe).
+- (void)checkLoaded:(long long)statusID video:(BOOL)video at:(CFAbsoluteTime)start wait:(double)wait {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        typeof(self) s = weakSelf;
+        if (!s || s.statusID != statusID || s.swipe || !s.viewer.view.window) return;  // swiped on or closed
+        UIView *root = s.viewer.view;
+        BOOL shown = video ? !CGRectIsNull(PMSWDrawnVideo(root)) : PMSWLargestImage(root).image != nil;
+        NSString *player = @"";
+        if (video) {
+            NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+            while (stack.count) {
+                UIView *v = stack.lastObject;
+                [stack removeLastObject];
+                if ([v.layer isKindOfClass:AVPlayerLayer.class]) {
+                    AVPlayerLayer *l = (AVPlayerLayer *)v.layer;
+                    AVPlayerItem *item = l.player.currentItem;
+                    player = [NSString stringWithFormat:@" (player: rate %.1f, item status %ld, ready %d, buffered %.1fs%@)", l.player.rate,
+                                                        (long)item.status, l.readyForDisplay, CMTimeGetSeconds(CMTimeRangeGetEnd(item.loadedTimeRanges.lastObject.CMTimeRangeValue)),
+                                                        item.error ? [@", error " stringByAppendingString:item.error.localizedDescription] : @""];
+                    break;
+                }
+                [stack addObjectsFromArray:v.subviews];
+            }
+            if (!player.length) player = @" (no player yet)";
+        }
+        PMSWLog([NSString stringWithFormat:@"post %lld after %.1fs: %@%@", statusID, CFAbsoluteTimeGetCurrent() - start,
+                                           shown ? @"showing" : @"NOT showing yet", player]);
+        if (!shown && wait < 3) [s checkLoaded:statusID video:video at:start wait:wait < 2 ? 2 : 3];
+    });
+}
+#endif
 
 #pragma mark To the poster's profile
 
